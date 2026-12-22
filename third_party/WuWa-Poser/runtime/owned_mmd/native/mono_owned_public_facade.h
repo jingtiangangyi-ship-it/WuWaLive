@@ -1,0 +1,77 @@
+#pragma once
+// Bind the public Mono exports and the helper's static entries once.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <array>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include "owned_recovery.h"
+#include "../../generated/GameCompat.generated.h"
+#include "../../../playback/ue_memory.h"
+
+namespace mono_owned {
+using ue_memory::Require;
+struct Assembly;struct Image;struct Klass;struct Method;struct Object;
+enum class Action:size_t {BeginTarget,CheckLoaded,ShowAtLocal,Stop,CheckReleased,MaintainStage};
+inline constexpr std::array<const char*,6> kActionNames={"BeginTarget","CheckLoaded","ShowAtLocal","Stop","CheckReleased","MaintainStage"};
+class Bridge {
+    owned_recovery::InvocationBoundary entry_;
+    Object* (__cdecl* invoke_)(Method*,void*,void**,Object**)=nullptr;
+    std::array<Method*,6> methods_{};Method* bind_session_=nullptr;
+    template<class F>static F Export(HMODULE module,const char* name){const auto entry=GetProcAddress(module,name);Require(entry,"public Mono export unavailable");return reinterpret_cast<F>(entry);}
+    struct HostLookup {
+        Image* (__cdecl* image)(Assembly*);
+        const char* (__cdecl* name)(Image*);
+        Image* found=nullptr;
+        static void __cdecl Visit(Assembly* assembly,void* state){
+            auto& lookup=*static_cast<HostLookup*>(state);
+            if(lookup.found)return;
+            auto* img=lookup.image(assembly);
+            const auto* path=img?lookup.name(img):nullptr;
+            if(!path)return;
+            std::string_view leaf(path);
+            leaf.remove_prefix(leaf.find_last_of("/\\")+1);
+            if(leaf=="WuWaLive.Host"||leaf=="WuWaLive.Host.dll")lookup.found=img;
+        }
+    };
+    void Bind(){
+        if(bind_session_)return;
+        const auto module=GetModuleHandleW(ww_game_compat::MonoRuntimeModuleWide);Require(module,"Mono runtime unavailable");
+        const auto current=Export<void* (__cdecl*)()>(module,"mono_thread_current");
+        Require(current(),"Studio game thread is not attached");
+        HostLookup host{Export<decltype(HostLookup::image)>(module,ww_game_compat::MonoExportAssemblyGetImage),
+                        Export<decltype(HostLookup::name)>(module,"mono_image_get_name")};
+        const auto each=Export<void (__cdecl*)(decltype(&HostLookup::Visit),void*)>(module,"mono_assembly_foreach");
+        each(&HostLookup::Visit,&host);
+        Require(host.found,"WuWaLive.Host is not loaded");
+        const auto find_class=Export<Klass* (__cdecl*)(Image*,const char*,const char*)>(module,ww_game_compat::MonoExportClassFromName);
+        const auto find_method=Export<Method* (__cdecl*)(Klass*,const char*,int32_t)>(module,ww_game_compat::MonoExportClassGetMethodFromName);
+        invoke_=Export<Object* (__cdecl*)(Method*,void*,void**,Object**)>(module,ww_game_compat::MonoExportRuntimeInvoke);
+        const auto klass=find_class(host.found,"WwPoser.ScenePlayback","ManagedBridge");Require(klass,"StudioPlayback unavailable");
+        for(size_t i=0;i<methods_.size();++i){methods_[i]=find_method(klass,kActionNames[i],0);Require(methods_[i],"loaded actor helper lacks a required action; restart the game once for this version");}
+        // Mono can retain a helper from an earlier package with identical
+        // action names. Require the current handshake before acquiring actors.
+        const auto compatibility=find_method(klass,"VerifyCompatibilityId",0);
+        Require(compatibility,"loaded actor helper lacks compatibility verification; restart the game once");
+        const auto bind_session=find_method(klass,"BindSession",0);Require(bind_session,"loaded owned helper lacks session isolation; restart the game once");
+        Call(compatibility,"loaded actor helper uses a different compatibility configuration; restart the game after updating Wuwa Poser");
+        bind_session_=bind_session;
+    }
+    void Call(Method* method,const char* failure="owned helper raised managed exception"){
+        Object* exception=nullptr;invoke_(method,nullptr,nullptr,&exception);Require(!exception,failure);
+    }
+public:
+    bool BeginEntered()const noexcept{return entry_.begin_entered;}
+    void Run(Action action){
+        // Same-session binding is idempotent. Another live session rejects
+        // here, before its owners could receive this caller's Stop action.
+        // Once that session has recovered, an empty rejected caller can bind
+        // and complete its own cleanup without retaining a dead-end worker.
+        entry_.Run(action==Action::BeginTarget,[&]{Bind();},[&]{Call(bind_session_);},[&]{Call(methods_[static_cast<size_t>(action)]);});
+    }
+};
+}

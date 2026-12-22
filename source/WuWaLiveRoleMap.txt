@@ -1,0 +1,77 @@
+1102	Sanhua	FemaleM	散华	Sanhua
+1103	BaiLian	FemaleXL	白芷	Baizhi
+1104	Lingyang	MaleS	凌阳	Lingyang
+1105	Zhezhi	FemaleM	折枝	Zhezhi
+1106	Youhu	FemaleS	釉瑚	Youhu
+1107	Kamola	FemaleMS	珂莱塔	Carlotta
+1107	Kmola	FemaleMS	珂莱塔	Carlotta
+1108	TaiDaoNv	FemaleXL	绯雪	Hiyuki
+1109	Luosela	FemaleXL	洛瑟菈	Lucilla
+1110	Suisui	FemaleM	穗穗	Suisui
+1202	Chixia	FemaleM	炽霞	Chixia
+1202	Maxiaofang	FemaleM	炽霞	Chixia
+1203	Anke	FemaleS	安可	Encore
+1204	Baer	MaleXL	莫特斐	Mortefi
+1204	Motefei	MaleXL	莫特斐	Mortefi
+1205	ChangLi	FemaleXL	长离	Changli
+1206	Bulante	MaleXL	布兰特	Brant
+1207	Lupa	FemaleM	露帕	Lupa
+1208	Jiabeilina	FemaleXL	嘉贝莉娜	Galbrena
+1209	Mone	FemaleMS	莫宁	Mornye
+1210	Aimisi	FemaleM	爱弥斯	Aemeath
+1210	AimisiGD	FemaleM	爱弥斯	Aemeath
+1211	Daniya	FemaleMS	达妮娅	Denia
+1212	Jingran	MaleM	景燃	Jingran
+1301	Kakaluo	MaleXL	卡卡罗	Calcharo
+1302	YinLin	FemaleM	吟霖	Yinlin
+1303	Yuanwu	MaleXL	渊武	Yuanwu
+1304	Jinxi	FemaleM	今汐	Jinhsi
+1305	Xiangliyao	MaleM	相里要	Xiangli Yao
+1306	Aogusita	FemaleXL	奥古斯塔	Augusta
+1307	Buling	FemaleMS	卜灵	Buling
+1308	Rebecca	FemaleMS	丽贝卡	Rebecca
+1309	Nanzhu	MaleM	漂泊者·导电	Rover: Electro
+1310	Nvzhu	FemaleM	漂泊者·导电	Rover: Electro
+1310	Nvzhu_XiaoFu	FemaleM	漂泊者·导电	Rover: Electro
+1311	Xinyuehu	FemaleXL	心	Hsin
+1311	XinyuehuShen	FemaleXL	心	Hsin
+1312	Suoming	FemaleS	锁暝	Suoming
+1402	Yangyang	FemaleM	秧秧	Yangyang
+1403	Qiushui	MaleXL	秋水	Aalto
+1404	Jiyan	MaleXL	忌炎	Jiyan
+1405	Jianxin	FemaleM	鉴心	Jianxin
+1406	Nanzhu	MaleM	漂泊者·气动	Rover: Aero
+1407	Xiakong	FemaleM	夏空	Ciaccona
+1408	Nvzhu	FemaleM	漂泊者·气动	Rover: Aero
+1408	Nvzhu_XiaoFu	FemaleM	漂泊者·气动	Rover: Aero
+1409	Fuludelisi	FemaleMS	卡提希娅	Cartethyia
+1409	Katixiya	FemaleMS	卡提希娅	Cartethyia
+1410	Younuo	FemaleM	尤诺	Iuno
+1411	Qiuyuan	MaleXL	仇远	Qiuyuan
+1412	Xigelika	FemaleMS	西格莉卡	Sigrika
+1413	Qingxiao	FemaleXL	清宵	Qingxiao
+1501	Nanzhu	MaleM	漂泊者·衍射	Rover: Spectro
+1502	Nvzhu	FemaleM	漂泊者·衍射	Rover: Spectro
+1502	Nvzhu_XiaoFu	FemaleM	漂泊者·衍射	Rover: Spectro
+1503	Jueyuan	FemaleS	维里奈	Verina
+1504	Dengdeng	FemaleMS	灯灯	Lumi
+1505	Shouanren	FemaleM	守岸人	Shorekeeper
+1506	Feibi	FemaleMS	菲比	Phoebe
+1507	Zanni	FemaleXL	赞妮	Zani
+1508	Qianxia	FemaleM	千咲	Chisa
+1509	LinNai	FemaleM	琳奈	Lynae
+1510	Luhesi	MaleXL	陆·赫斯	Luuk Herssen
+1511	Lucy	FemaleM	露西	Lucy
+1512	Lili	FemaleMS	莉莉	Lily
+1601	Taohua	FemaleM	桃祈	Taoqi
+1601	Taoqi	FemaleM	桃祈	Taoqi
+1602	Danjin	FemaleM	丹瑾	Danjin
+1602	Micai	FemaleM	丹瑾	Danjin
+1603	Chun	FemaleM	椿	Camellya
+1604	Nvzhu	FemaleM	漂泊者·湮灭	Rover: Havoc
+1604	Nvzhu_XiaoFu	FemaleM	漂泊者·湮灭	Rover: Havoc
+1605	Nanzhu	MaleM	漂泊者·湮灭	Rover: Havoc
+1606	Luokeke	FemaleS	洛可可	Roccia
+1607	Kanteleila	FemaleXL	坎特蕾拉	Cantarella
+1608	Fuluoluo	FemaleM	弗洛洛	Phrolova
+1610	Xuanling	FemaleM	秧秧·玄翎	Yangyang: Xuanling

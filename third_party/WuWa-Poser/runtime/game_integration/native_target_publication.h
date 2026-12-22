@@ -1,0 +1,46 @@
+#pragma once
+#include "object_identity.h"
+#include "../generated/GameCompat.generated.h"
+#include "../../playback/native_animation_target.h"
+
+// Only the creator or the SceneTeam adapter publishes this permission. A
+// discovered graph cannot grant itself authority over a different actor.
+namespace native_target_publication {
+namespace target=native_animation_target;
+inline void Publish(target::AuthoritySnapshot& state,const target::AuthorityTarget& identity,bool valid){
+    const auto previous=state.sequence;
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&state.sequence),LONG64(previous+1));
+    state.epoch=identity.epoch;state.policy=uint32_t(identity.policy);state.valid=valid?1u:0u;
+    state.actor=identity.actor;state.mesh=identity.mesh;state.mesh_asset=identity.mesh_asset;
+    state.skeleton_asset=identity.skeleton_asset;state.main_anim=identity.main_anim;
+    state.actor_index=identity.actor_index;state.actor_serial=identity.actor_serial;
+    state.mesh_index=identity.mesh_index;state.mesh_serial=identity.mesh_serial;
+    MemoryBarrier();InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&state.sequence),LONG64(previous+2));
+}
+inline void Revoke(target::AuthoritySnapshot& state){const auto sequence=state.sequence;
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&state.sequence),LONG64(sequence+1));
+    state.valid=0;MemoryBarrier();InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&state.sequence),LONG64(sequence+2));
+}
+template<class R>Json Token(R& reader,const Go& go,const Pool& pool,const ww_object::Identity& object){
+    return ww_object::Token(object,ww_object::Name(reader,pool,object),ww_object::ClassName(reader,go,pool,object.cls));
+}
+template<class R>Json Export(R& reader,const Go& go,const Pool& pool,const Json& seed,
+    const ww_object::Identity& actor,const ww_object::Identity& mesh,const ww_object::Identity& asset,
+    const ww_object::Identity& skeleton,const ww_object::Identity& main,target::AuthoritySnapshot& authority,
+    target::OwnerPolicy policy,uint64_t epoch){
+    target::AuthorityTarget identity{policy,epoch,uint64_t(&authority),actor.object,mesh.object,asset.object,skeleton.object,main.object,
+        actor.index,actor.serial,mesh.index,mesh.serial};
+    Json cfg=seed;
+    cfg["object"]=Hex(mesh.object);cfg["index"]=mesh.index;cfg["serial"]=mesh.serial;cfg["item_address"]=Hex(mesh.item);
+    cfg["class_address"]=Hex(mesh.cls);cfg["outer_address"]=Hex(mesh.outer);cfg["vtable"]=Hex(mesh.vtable);cfg["name_words"]=mesh.name;
+    const auto image=uint64_t(GetModuleHandleW(nullptr));
+    cfg["gobjects_rva"]=Hex(go.address-image);cfg["name_pool_rva"]=Hex(pool.address-image);
+    cfg["compatibility_id"]=ww_game_compat::CompatibilityId;
+    cfg["animation_target"]={{"schema",1},{"owner_policy",target::PolicyName(policy)},{"session_epoch",Hex(epoch)},
+        {"authority_address",Hex(uint64_t(&authority))},
+        {"actor",Token(reader,go,pool,actor)},{"mesh",Token(reader,go,pool,mesh)},{"mesh_asset",Token(reader,go,pool,asset)},
+        {"skeleton_asset",Token(reader,go,pool,skeleton)},{"main_anim",Token(reader,go,pool,main)}};
+    Publish(authority,identity,true);
+    return cfg;
+}
+}
