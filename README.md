@@ -1,21 +1,45 @@
-# WuWaLive 0.6 · MMD 测试版
+<div align="center">
 
-[Source / 源码](source) · [Build / 编译](BUILD.md) · [GPL-3.0-only](LICENSE) · [第三方许可](NOTICES.md)
+# WuWaLive
 
-WuWaLive 是《鸣潮》Windows x64 版的 ReShade 附加组件，提供动作播放、姿势编辑、多人演员工作室及实验性的 MMD 播放。与 WuWaCamera 共用时可从 F11 面板进入。
+### 让角色动起来，拍下你想要的瞬间。
 
-**0.6 是计划对外使用的版本号，对应内部构建 `0.42.0-mmd.47`，标签为 `v0.6-mmd.47`。** 本次仅发布源码。该构建延后托管组件初始化，进世界、连续换人、首次播放的实机验证尚未完成。此前版本出现过崩溃和选人失效。双人构图、托举接触、肢体扭转和衣物穿插仍可能异常。
+动作与表情 · 姿势编辑 · 多人合影
 
-公开构建可编译插件、转换器及播放组件。头像、口型和模型预览资料、服装预计算数据、舞曲与游戏资源未随仓库发布。完整播放所需的本地输入见编译说明。未验证鸣潮 4.0 和 ACE 兼容性。使用第三方插件存在账号风险。
+[使用指南](#开始使用) · [查看源码](source) · [编译说明](BUILD.md) · [English](README.en.md)
 
-## English
+</div>
 
-WuWaLive is a Windows x64 ReShade add-on for Wuthering Waves. It includes animation playback, pose editing, Actor Studio and experimental MMD playback. The planned public version **0.6** maps to **0.42.0-mmd.47**. This is a source preview. The public build omits asset-dependent features. The previous test build had crashes and character selection failures. World entry, actor changes and first playback still need in-game validation. Game 4.0 and anti-cheat compatibility are unverified. Use carries account risk.
+---
 
-| Area | Entry point |
-|---|---|
-| Add-on and UI | [WuWaLiveAddon.cpp](source/WuWaLiveAddon.cpp), [WuWaLivePanel.hpp](source/WuWaLivePanel.hpp) |
-| Managed host | [WuWaLiveHost.cs](source/WuWaLiveHost.cs), [build script](tools/Build-WuWaLiveHost.ps1) |
-| Import and playback | [MMD panel](source/WuWaLiveMmd.hpp), [conversion](WuWaLiveMMD), [session](session39) |
-| Motion and physics | [body compiler](body/tools/mmd_body_compile.cpp), [worker](worker/worker.cpp), [skin](skin/skin.cpp) |
-| WuWa-Poser integrations | [Notices and modifications](NOTICES.md) |
+WuWaLive 是为《鸣潮》制作的 ReShade 附加组件。你可以让角色换个站姿、做出喜欢的表情，也可以邀请其他角色入镜，安排一场双人互动或多人合影。
+
+> **风险提示：使用第三方 MOD 可能存在封号风险，请自行评估后使用。**
+
+## 你可以用它做什么
+
+| 功能 | 体验 |
+| --- | --- |
+| 动作库 | 浏览待机动作和拍照姿势，收藏常用动作，随时切换。 |
+| 表情编辑 | 从预设开始，微调眼睛和嘴角，让表情配合动作。 |
+| 姿势工作室 | 调整头部、手臂和身体姿势，保存喜欢的造型。 |
+| 多人合影 | 安排角色的站位与朝向，分别设置动作，或让大家做镜像动作。 |
+| 双人互动 | 让两位角色牵手、拥抱，搭配合适的拍摄角度。 |
+
+## 开始使用
+
+需要 **Windows x64、游戏 DirectX 12 模式，以及支持完整附加组件的 ReShade**。
+
+1. 独立使用时，默认按 `F10` 打开 WuWaLive。与 [WuWaCamera](https://github.com/jingtiangangyi-ship-it/WuWaCamera) 共用面板时，按 `F11` 进入。
+2. 先在「动作」里选一个站姿，再切到「表情」调整神态。
+3. 拍合影时，先安排好角色的位置和朝向，再分别调整动作。搭配 WuWaCamera 的越肩镜头，可以从角色身旁取景。
+
+## 版本与兼容
+
+当前公开的是 **WuWaLive 0.6 源码**。GitHub 的 `Download ZIP` 下载的是源代码，无法直接安装。鸣潮 4.0 的兼容性尚未验证。构建所需资源和已知问题见[编译说明](BUILD.md)。
+
+## 反馈与交流
+
+欢迎到 [Issues](https://github.com/jingtiangangyi-ship-it/WuWaLive/issues) 反馈问题。请写明游戏版本、渠道、角色、所用动作和复现步骤。涉及姿势或表情时，附上截图或短视频会更方便定位。上传前请遮挡账号信息。
+
+[GPL-3.0](LICENSE) · [第三方许可与致谢](NOTICES.md)

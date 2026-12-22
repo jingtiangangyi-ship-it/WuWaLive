@@ -1,5 +1,21 @@
 # Build WuWaLive 0.6 on Windows x64
 
+## 版本与已知问题 / Version and known issues
+
+0.6 对应 `0.42.0-mmd.47`。本次调整了托管组件的启动时机。此前出现过崩溃和选人失效，进世界、连续换人、首次播放尚待实机复核。双人构图、托举、肢体扭转及衣物穿插仍有已知问题。
+
+The original build delays managed startup until the panel is requested. Previous builds had crashes and character selection failures. World entry, actor changes and initial playback still need in-game validation. Two-person framing, lifts, limb rotation and cloth clipping remain open issues.
+
+| Area | Entry point |
+|---|---|
+| Add-on and UI | [WuWaLiveAddon.cpp](source/WuWaLiveAddon.cpp), [WuWaLivePanel.hpp](source/WuWaLivePanel.hpp) |
+| Managed host | [WuWaLiveHost.cs](source/WuWaLiveHost.cs), [build script](tools/Build-WuWaLiveHost.ps1) |
+| Import and playback | [MMD panel](source/WuWaLiveMmd.hpp), [conversion](WuWaLiveMMD), [session](session39) |
+| Motion and physics | [body compiler](body/tools/mmd_body_compile.cpp), [worker](worker/worker.cpp), [skin](skin/skin.cpp) |
+| WuWa-Poser integrations | [Notices and modifications](NOTICES.md) |
+
+## Requirements
+
 安装 VS 2022 桌面 C++、MSVC v143、Roslyn、Windows SDK、Git、CMake 3.24+、.NET Framework 4.x 和 .NET 10 运行时。在仓库根目录用 Windows PowerShell 5.1 执行下列命令。首次运行需要联网下载依赖。
 
 Use Visual Studio 2022 with Desktop development with C++, MSVC v143, Roslyn, Windows SDK, Git, CMake 3.24+, .NET Framework 4.x and the .NET 10 runtime. In Windows PowerShell 5.1 with CMake on PATH run
