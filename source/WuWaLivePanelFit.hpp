@@ -77,5 +77,5 @@ inline constexpr SkirtFit skirt_fit[]={
 {0.25f,1.36f},
 {0.25f,1.36f},
 {0.25f,1.28f}
-};
+,{0.25f,1.28f},{0.25f,1.28f},{0.25f,1.28f}};
 }

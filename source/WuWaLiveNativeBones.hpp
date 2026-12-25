@@ -37,7 +37,7 @@ struct Signature {
     bool valid() const noexcept { return matches == 1 && parent_found; }
 };
 
-inline Signature scan(std::span<const uint8_t> code) noexcept {
+inline Signature scan(std::span<const uint8_t> code, bool layout40 = false) noexcept {
     Signature result;
     size_t consumed = 0;
     while (code.size() >= std::size(entry_pattern)) {
@@ -47,7 +47,9 @@ inline Signature scan(std::span<const uint8_t> code) noexcept {
         const size_t offset = static_cast<size_t>(first - code.data());
         bool equal = true;
         for (size_t i = 1; i < std::size(entry_pattern); ++i) {
-            if (entry_pattern[i] != -1 && first[i] != entry_pattern[i]) {
+            // Reference skeleton count is at 0x3D8 on the reviewed CN, Bilibili and Global 4.0 images.
+            const int expected = layout40 && i == std::size(entry_pattern) - 4 ? 0xD8 : entry_pattern[i];
+            if (expected != -1 && first[i] != expected) {
                 equal = false;
                 break;
             }
@@ -103,21 +105,32 @@ inline const uint8_t* locate_main_entry(const uint8_t* image, size_t& image_size
     const auto* sections = IMAGE_FIRST_SECTION(pe);
     if (!readable(sections, pe->FileHeader.NumberOfSections * sizeof(*sections), image)) return {};
     const uint8_t* entry = nullptr;
+    const auto size = pe->OptionalHeader.SizeOfImage;
+    const auto timestamp = pe->FileHeader.TimeDateStamp;
+    const bool cn_or_bili40 = (size == 0xB901000 || size == 0xB8FD000) && timestamp == 0x6B203AD1;
+    const bool global40 = size == 0xB85F000 && timestamp == 0x6B203ACB;
+    const size_t expected_entry = cn_or_bili40 ? 0x55FF7F0 : global40 ? 0x55EDFB0 : 0;
+    size_t total_matches = 0;
     // The official client labels its .text-equivalent code section ".std".
     // Inspect every executable code section to enforce uniqueness across the image.
     for (WORD i = 0; i < pe->FileHeader.NumberOfSections; ++i) {
         const auto& section = sections[i];
         if (!executable_code(section)) continue;
-        const auto size = pe->OptionalHeader.SizeOfImage;
         const auto length = section.Misc.VirtualSize;
+        if (!length || section.VirtualAddress >= size || length > size - section.VirtualAddress) return nullptr;
         const auto* start = image + section.VirtualAddress;
-        if (!length || section.VirtualAddress >= size || length > size - section.VirtualAddress
-            || !readable(start, length, image)) return nullptr;
-        const auto sig = scan({start, length});
-        if (!sig.matches) continue;
-        if (entry || !sig.valid()) return nullptr;
-        entry = start + sig.offset;
+        if (!readable(start, length, image)) return nullptr;
+        const std::span<const uint8_t> code{start, length};
+        const Signature signatures[]{scan(code, true), expected_entry ? Signature{} : scan(code, false)};
+        for (const auto& sig : signatures) {
+            if (!sig.matches) continue;
+            total_matches += sig.matches;
+            if (total_matches != 1 || !sig.valid()) return nullptr;
+            if (expected_entry && section.VirtualAddress + sig.offset != expected_entry) return nullptr;
+            entry = start + sig.offset;
+        }
     }
+    if (total_matches != 1) return nullptr;
     image_size = pe->OptionalHeader.SizeOfImage;
     return entry;
 }
@@ -725,9 +738,10 @@ inline constexpr WuWaCameraBoneConsumerV1 host_consumer{
 #include "WuWaLiveClothAudit.inl"
 #include "Native35.inl"
 struct DuoPose {
-    native35::Route nativeRoute[2];
-    ClothAudit cloth[2];
-    wuwa_live_dance::LiveFabric danceFabric[2];
+    static constexpr int max_cast=wuwa_live_dance::max_cast;
+    native35::Route nativeRoute[max_cast];
+    ClothAudit cloth[max_cast];
+    wuwa_live_dance::LiveFabric danceFabric[max_cast];
     struct ActorEdit {
         int session{},revision{};
         pose::BoneOffsets angles{};
@@ -740,14 +754,69 @@ struct DuoPose {
     };
     Published<CrossRigs> rigs;
     std::atomic<uintptr_t> player{},partner{};
+    std::array<std::atomic<uintptr_t>,max_cast> castMesh{};
+    std::array<Published<CrossRig>,max_cast> castRig{};
+    struct CastWorlds {
+        uint64_t generation{};
+        std::array<handhold::World,max_cast> world{};
+    };
+    Published<CastWorlds> ensembleWorlds;
+    std::array<Published<handhold::World>,max_cast> stagedWorld;
     std::atomic<uint64_t> controls{};
     Published<choreography::Frame> hands;
     struct Eye {
         uint64_t generation{},tick{};
         float pose[5]{};
-        pose::V3 head{},neck{};
+        pose::V3 head{},neck{},skull{};
     };
-    Published<Eye> eyes[2];
+    Published<Eye> eyes[max_cast];
+    struct LiveBody {
+        uint64_t generation{},tick{};
+        pose::V3 pelvis{},chest{},head{},leftHand{},rightHand{};
+        float feetZ{};
+        pose::V3 stageFront{},stageRight{},liveFront{};
+    };
+    Published<LiveBody> liveBodies[max_cast];
+    static LiveBody live_body_pose(const CrossRig& rig,const pose::Transform* data,
+                                   const choreography::Frame& frame,int side,uint64_t now){
+        using namespace pose;
+        CrossGripPose cs;
+        grip_component_pose(rig,data,cs);
+        if(rig.upper_neck>=0)
+            cs[7]=grip_compose(grip_compose(cs[6],data[rig.upper_neck]),data[rig.index[7]]);
+        const auto& w=frame.world[side];
+        const auto toWorld=[&](const V3& p){
+            const V3 r=rotate(w.rotation,product(w.scale,p));
+            return V3{float(w.x)+r.x,float(w.y)+r.y,float(w.z)+r.z};
+        };
+        const V3 rightLocal=handhold::lateral(rig);
+        const V3 frontLocal=pose::cross(rightLocal,axes[2]);
+        const Q headTurn=unit(cs[7].rotation*inverse(rig.reference[7].rotation));
+        const V3 headFwd=rotate(headTurn,frontLocal);
+        const V3 headUp=rotate(headTurn,axes[2]);
+        const float size=std::clamp(handhold::arm(rig,1)/55.f,.8f,1.2f);
+        const V3 eyeLocal=cs[7].position+(headFwd*6.1f+headUp*4.2f)*size;
+
+        const V3 pelvisW=toWorld(cs[2].position);
+        const V3 chestW=toWorld(cs[5].position);
+        const V3 headW=toWorld(eyeLocal);
+        const V3 lHandW=toWorld(cs[11].position);
+        const V3 rHandW=toWorld(cs[15].position);
+        const V3 lFootW=toWorld(cs[18].position);
+        const V3 rFootW=toWorld(cs[22].position);
+        const float feetZ=(std::min)(lFootW.z,rFootW.z)-8.f;
+
+        V3 stFront=rotate(w.rotation,frontLocal);stFront.z=0.f;
+        stFront=length(stFront)>1e-4f?unit(stFront):V3{1.f,0.f,0.f};
+        V3 stRight=rotate(w.rotation,rightLocal);stRight.z=0.f;
+        stRight=length(stRight)>1e-4f?unit(stRight):V3{-stFront.y,stFront.x,0.f};
+
+        const Q chestTurn=unit(cs[5].rotation*inverse(rig.reference[5].rotation));
+        V3 liveFwd=rotate(w.rotation*chestTurn,frontLocal);liveFwd.z=0.f;
+        liveFwd=length(liveFwd)>1e-4f?unit(liveFwd):stFront;
+
+        return {frame.generation,now,pelvisW,chestW,headW,lHandW,rHandW,feetZ,stFront,stRight,liveFwd};
+    }
     struct CameraFace {
         uint64_t generation{},tick{};
         float time{};
@@ -777,7 +846,7 @@ struct DuoPose {
             GetTickCount64()-sample.tick>150)return 0;
         return sample.gaze;
     }
-    std::atomic<int> castSlots[2]{-1,-1};
+    std::atomic<int> castSlots[max_cast]{-1,-1,-1,-1,-1,-1};
     static Eye eye_pose(const CrossRig& rig,const pose::Transform* data,const choreography::Frame& frame,int side,pose::Q glance={}){
         using namespace pose;
         CrossGripPose cs;
@@ -803,12 +872,13 @@ struct DuoPose {
             return V3{float(w.x+v.x),float(w.y+v.y),float(w.z+v.z)};
         };
         return {frame.generation,frame.tick,{float(w.x+offset.x),float(w.y+offset.y),float(w.z+offset.z),
-            std::atan2(gaze.z,std::hypot(gaze.x,gaze.y))/radians,std::atan2(gaze.y,gaze.x)/radians},landmark(7),landmark(6)};
+            std::atan2(gaze.z,std::hypot(gaze.x,gaze.y))/radians,std::atan2(gaze.y,gaze.x)/radians},landmark(7),landmark(6),
+            landmark(7)+rotate(w.rotation,product(w.scale,rotate(turn,axes[2])*(6.f*size)))};
     }
-    std::atomic<uint64_t> seen[2]{},failed{};
-    // Slots 0-2 reflect companions. Slots 3-6 apply only the independent actor's own edits.
+    std::atomic<uint64_t> seen[max_cast]{},failed{};
+    // Slots 0-2 reflect companions. Slots 3-8 apply only the independent actor's own edits.
     static constexpr int first_actor=3;
-    std::array<MirrorSlot,7> mirrors{};
+    std::array<MirrorSlot,first_actor+max_cast> mirrors{};
     struct EditSlot {
         std::mutex fabricMutex;
         pose::FabricMotion motion{};
@@ -817,11 +887,23 @@ struct DuoPose {
         Published<ActorEdit> draft;
         std::atomic<int> bound{},applied{};
     };
-    std::array<EditSlot,4> edits{};
+    std::array<EditSlot,max_cast> edits{};
     void submit_actor(int index,int session,int revision,const pose::BoneOffsets& angles,bool preview=false){
+        if(index<0||index>=max_cast)return;
         auto& edit=edits[index];
         if(edit.bound.load()!=session)clear_mirror(index+first_actor);
         edit.draft.write({session,revision,angles,preview});
+    }
+    void publish_cast_world(int index,const handhold::World& w){
+        if(index>=0&&index<max_cast)stagedWorld[index].write(w);
+    }
+    bool bind_cast(int index,const CrossRig& target){
+        if(index<2||index>=max_cast||!cross_rig_valid(target))return false;
+        castMesh[index].store(0);
+        seen[index].store(0);
+        castRig[index].write(target);
+        castMesh[index].store(target.mesh);
+        return true;
     }
     uint64_t generation{};
     static constexpr uint64_t holding=1ull<<49;
@@ -831,24 +913,45 @@ struct DuoPose {
         if(!rigs.read(pair)||!player.load())return -1;
         if(kind==wuwa_live_duo::Duet){
             auto& dance=wuwa_live_dance::player;
-            auto clip=dance.active.load();
-            if(!clip||!clip->parts[0].matches(pair.source))return -1;
-            if(clip->sides()==2?(!partner.load()||!clip->parts[1].matches(pair.target)):pair.target.mesh!=0)return -1;
+            auto ens=dance.ensemble.load();
+            if(!ens||ens->count<1||ens->count>max_cast)return -1;
+            const auto& m0=ens->members[0];
+            if(!m0.clip||!m0.clip->parts[m0.clipSide].matches(pair.source))return -1;
+            if(ens->count>=2){
+                const auto& m1=ens->members[1];
+                if(!partner.load()||!m1.clip||!m1.clip->parts[m1.clipSide].matches(pair.target))return -1;
+            }else if(pair.target.mesh!=0)return -1;
+            for(int p=2;p<ens->count;++p){
+                const auto& mp=ens->members[p];
+                CrossRig cr{};
+                if(!mp.clip||!castMesh[p].load()||!castRig[p].read(cr)||!mp.clip->parts[mp.clipSide].matches(cr))return -1;
+            }
             if(t<0){
                 dance.previous=0;dance.generation=pair.generation;
                 return 1;
             }
             if(dance.generation!=pair.generation||failed.load()==pair.generation)return -3;
             const auto now=GetTickCount64();
-            // Publish a zero-time pose for both actors before audio and camera start.
-            const bool waiting=!dance.tick.load()&&(!seen[0].load()||(clip->sides()==2&&!seen[1].load()));
+            // Publish a zero-time pose for all ensemble actors before audio and camera start.
+            bool missingSeen=false;
+            for(int i=0;i<ens->count;++i)if(!seen[i].load()){missingSeen=true;break;}
+            const bool waiting=!dance.tick.load()&&missingSeen;
             if(waiting)dance.previous=t;
-            else if(!dance.advance(t,clip->duration(),now))return 2;
+            else if(!dance.advance(t,ens->duration,now))return 2;
             choreography::Frame frame{};
             frame.generation=pair.generation;frame.tick=now;frame.time=dance.time.load();
             frame.kind=kind;frame.world[0]=a;frame.world[1]=b;
+            CastWorlds cw{};
+            cw.generation=pair.generation;
+            cw.world[0]=a;cw.world[1]=b;
+            for(int p=2;p<ens->count;++p){
+                handhold::World wp{};
+                if(!stagedWorld[p].read(wp))wp=a;
+                cw.world[p]=wp;
+            }
+            ensembleWorlds.write(cw);
             hands.write(frame);
-            for(int i=0;i<clip->sides();++i){
+            for(int i=0;i<ens->count;++i){
                 const auto stamp=seen[i].load();
                 if(!stamp||now>stamp+300)return t>0?(-4-i):0;
             }
@@ -876,7 +979,12 @@ struct DuoPose {
         }
         return 1;
     }
-    void clear(){controls.store(0);player.store(0);partner.store(0);for(auto& slot:castSlots)slot.store(-1);}
+    void clear(){
+        controls.store(0);player.store(0);partner.store(0);
+        for(auto& m:castMesh)m.store(0);
+        for(auto& s:seen)s.store(0);
+        for(auto& slot:castSlots)slot.store(-1);
+    }
     bool bind_mirror(int slot,const CrossRig& target){
         if(slot<0||slot>=int(mirrors.size())||!cross_rig_valid(target))return false;
         auto& ms=mirrors[slot];
@@ -921,7 +1029,10 @@ struct DuoPose {
     }
     bool relevant(void* m) const {
         const auto ptr=reinterpret_cast<uintptr_t>(m);
-        if(controls.load()&&(player.load()==ptr||partner.load()==ptr))return true;
+        if(controls.load()){
+            if(player.load()==ptr||partner.load()==ptr)return true;
+            for(int p=2;p<max_cast;++p)if(castMesh[p].load()==ptr)return true;
+        }
         for(const auto& ms:mirrors)if(ms.active.load()&&ms.mesh.load()==ptr)return true;
         return false;
     }
@@ -963,6 +1074,28 @@ struct DuoPose {
             const auto rest=rotate(inverse(r.reference[1].rotation),r.reference[2].position-r.reference[1].position);
             pelvis=pelvis-localRight*(2*dot(pelvis-rest,localRight));
         }
+        return true;
+    }
+    static bool mirror_dance(const CrossRig& r,const wuwa_live_dance::Clip& clip,
+                             const choreography::Frame& frame,int side,pose::Transform* output,bool ownStage){
+        using namespace pose;
+        auto right=r.reference[20].position-r.reference[16].position;
+        right.z=0;right=unit(right);
+        if(length(right)<.9f)return false;
+        const auto& p=clip.parts[side];
+        const auto& w=frame.world[side];
+        const auto& origin=ownStage?w:frame.world[0];
+        const Q stage=origin.rotation*(ownStage?p.basis:clip.parts[0].basis);
+        const Q relative=ownStage?Q{}:unit(inverse(w.rotation)*stage*inverse(p.basis));
+        const V3 shift=ownStage?V3{}:V3{float(origin.x-w.x),float(origin.y-w.y),float(origin.z-w.z)};
+        const V3 anchor=rotate(inverse(w.rotation),shift+V3{0,0,clip.height(side)})+rotate(relative,p.bind[0]);
+        const V3 plane=rotate(relative,right);
+        auto& root=output[r.index[0]];
+        const V3 disp=root.position-anchor;
+        root.position=anchor+(disp-plane*(2.f*dot(disp,plane)));
+        if(!ownStage)root.rotation=unit(inverse(relative)*root.rotation);
+        if(!adjust(r,output,true,0.f,0.f))return false;
+        if(!ownStage)root.rotation=unit(relative*root.rotation);
         return true;
     }
     static void fabric(const CrossRig& mr,pose::Transform* data,int count,EditSlot& edit,const ActorEdit& frame,float gain=1.f){
@@ -1007,7 +1140,12 @@ struct DuoPose {
         const auto* a=static_cast<const LocalArray*>(local);
         static thread_local std::array<pose::Transform,pose::max_bones> copy;
         const auto ptr=reinterpret_cast<uintptr_t>(mesh);
-        if(!contactActive||(player.load()!=ptr&&partner.load()!=ptr)){
+        auto is_active_cast=[&](uintptr_t p)noexcept{
+            if(player.load()==p||partner.load()==p)return true;
+            for(int i=2;i<max_cast;++i)if(castMesh[i].load()==p)return true;
+            return false;
+        };
+        if(!contactActive||!is_active_cast(ptr)){
             for(int slot=0;slot<int(mirrors.size());++slot){
                 auto& ms=mirrors[slot];
                 if(!ms.active.load()||ms.mesh.load()!=ptr)continue;
@@ -1079,17 +1217,28 @@ struct DuoPose {
         }
         CrossRigs pair;
         if(!flags||!rigs.read(pair))return false;
-        const bool guest=pair.target.matches(mesh,asset);
-        if(!guest&&!pair.source.matches(mesh,asset))return false;
-        const auto& r=guest?pair.target:pair.source;
+        int castIdx=-1;
+        CrossRig extraRig{};
+        if(pair.source.matches(mesh,asset))castIdx=0;
+        else if(pair.target.matches(mesh,asset))castIdx=1;
+        else if(contactActive){
+            for(int p=2;p<max_cast;++p){
+                if(castMesh[p].load()==ptr&&castRig[p].read(extraRig)&&extraRig.matches(mesh,asset)){
+                    castIdx=p;break;
+                }
+            }
+        }
+        if(castIdx<0)return false;
+        const bool guest=castIdx==1;
+        const auto& r=(castIdx==0)?pair.source:(castIdx==1?pair.target:extraRig);
         if(!a||!a->data||a->num>r.count||a->max<a->num||a->num<=*std::max_element(r.index.begin(),r.index.end()))return false;
         const auto degrees=[&](int shift){return float(int((flags>>shift)&4095)-2048)*.025f;};
-        const float yaw=degrees(guest?24:0),pitch=degrees(guest?36:12);
+        const float yaw=castIdx<2?degrees(guest?24:0):0.f,pitch=castIdx<2?degrees(guest?36:12):0.f;
         const bool flip=guest&&(flags&(1ull<<48));
         if(!contactActive&&!flip&&yaw==0&&pitch==0)return false;
         if(r.upper_neck>=a->num)return false;
         std::memcpy(copy.data(),a->data,sizeof(pose::Transform)*a->num);
-        if(!adjust(r,copy.data(),flip,yaw,pitch))return false;
+        if(castIdx<2&&!adjust(r,copy.data(),flip,yaw,pitch))return false;
         if(contactActive){
             choreography::Frame frame;
             const auto now=GetTickCount64();
@@ -1099,44 +1248,60 @@ struct DuoPose {
                 if(index>=a->num||(index>=0&&!cross_transform_valid(copy[index])))return false;
             for(int index:r.index)if(!cross_transform_valid(copy[index]))return false;
             if(frame.kind==wuwa_live_duo::Duet){
-                auto clip=wuwa_live_dance::player.active.load();
-                const int side=guest?1:0;
-                auto& view=wuwa_live_duo::interaction_view;
-                const bool firstPerson=!wuwa_live_dance::player.camera.load()&&view.choice.load()==side+1;
-                const bool confirmed=firstPerson&&view.applied.load()==side+1&&
-                    view.generation.load()==frame.generation&&now-view.confirmed.load()<100;
-                const char* applied=nullptr;
-                const auto route=nativeRoute[side].mode(r,frame,side);
-                if(route==native35::Route::Mode::Missing)return false;
-                if(!clip||frame.generation!=wuwa_live_dance::player.generation.load()||
-                   !clip->parts[side].matches(r)||!native35::finish(route,*clip,frame,side,
-                       static_cast<const pose::Transform*>(a->data),copy.data(),a->num,confirmed,
-                       danceFabric[side],wuwa_live_dance::player.liveFabric.load(),applied)){
+                auto ens=wuwa_live_dance::player.ensemble.load();
+                if(!ens||castIdx>=ens->count||frame.generation!=wuwa_live_dance::player.generation.load()){
                     failed.store(frame.generation);return false;
                 }
-                wuwa_live_dance::player.appliedPhysics[side].store(applied);
-                cloth[side].observe(applied,frame.generation,now,frame.time,side?clip->reply:clip->lead,r,
+                const auto& mem=ens->members[castIdx];
+                const auto& clip=mem.clip;
+                const int side=mem.clipSide;
+                CastWorlds cw{};
+                choreography::Frame gframe=frame;
+                if(ensembleWorlds.read(cw)&&cw.generation==frame.generation){
+                    gframe.world[0]=cw.world[mem.groupLead];
+                    gframe.world[1]=cw.world[castIdx];
+                }
+                if(clip&&gframe.time>clip->duration())gframe.time=clip->duration();
+                auto& view=wuwa_live_duo::interaction_view;
+                const bool firstPerson=!wuwa_live_dance::player.camera.load()&&view.choice.load()==castIdx+1;
+                const bool confirmed=firstPerson&&view.applied.load()==castIdx+1&&
+                    view.generation.load()==frame.generation&&now-view.confirmed.load()<100;
+                const char* applied=nullptr;
+                const auto route=nativeRoute[castIdx].mode(r,gframe,side);
+                if(route==native35::Route::Mode::Missing)return false;
+                const bool ownStage=mem.ownStage;
+                const bool mirrorSide=wuwa_live_dance::player.mirror[castIdx].load();
+                if(!clip||!clip->parts[side].matches(r)||!native35::finish(route,*clip,gframe,side,
+                       static_cast<const pose::Transform*>(a->data),copy.data(),a->num,confirmed,
+                       danceFabric[castIdx],wuwa_live_dance::player.liveFabric.load(),applied,
+                       ownStage,mirrorSide,[&](pose::Transform* out){return mirror_dance(r,*clip,gframe,side,out,ownStage);},castIdx)){
+                    failed.store(frame.generation);return false;
+                }
+                wuwa_live_dance::player.appliedPhysics[castIdx].store(applied);
+                cloth[castIdx].observe(applied,frame.generation,now,gframe.time,mem.model,r,
                     static_cast<const pose::Transform*>(a->data),copy.data());
-                if(wuwa_live_dance::player.camera.load())
-                    faces[side].write(cameraFace(r,copy.data(),frame,side));
+                // Always publish live world-space body landmarks for all 1..6 actors (Native39 & XPBD alike!)
+                liveBodies[castIdx].write(live_body_pose(r,copy.data(),gframe,side,now));
+                if(castIdx<2&&wuwa_live_dance::player.camera.load())
+                    faces[castIdx].write(cameraFace(r,copy.data(),gframe,side));
                 if(firstPerson){
-                    if(!confirmed&&clip->transition(frame.time)){
-                        // Propose the final eye position before hiding the head. If the
-                        // camera is unavailable the visible actor keeps its original fade.
+                    if(!confirmed&&clip->transition(gframe.time)){
                         static thread_local std::array<pose::Transform,pose::max_bones> proposal;
                         std::copy_n(copy.begin(),a->num,proposal.begin());
-                        if(!clip->apply(frame,side,proposal.data(),a->num,true))return false;
-                        eyes[side].write(eye_pose(r,proposal.data(),frame,side));
-                    }else eyes[side].write(eye_pose(r,copy.data(),frame,side));
-                    if(confirmed){
+                        if(!clip->apply(gframe,side,proposal.data(),a->num,true,ownStage,castIdx))return false;
+                        if(mirrorSide&&route==native35::Route::Mode::Legacy&&!mirror_dance(r,*clip,gframe,side,proposal.data(),ownStage))return false;
+                        eyes[castIdx].write(eye_pose(r,proposal.data(),gframe,side));
+                    }else eyes[castIdx].write(eye_pose(r,copy.data(),gframe,side));
+                    if(confirmed&&!view.v4.load()){
                         auto& head=copy[r.index[7]];head.scale={.001f,.001f,.001f};
                     }
                 }
-                seen[side].store(now);
+                seen[castIdx].store(now);
                 LocalArray work{copy.data(),a->num,a->num};
                 original(mesh,asset,&work,comp);
                 return true;
             }
+            if(castIdx>=2)return false;
             const bool solved=frame.kind>=wuwa_live_duo::Piggyback?choreography::solve(r,copy.data(),frame,guest?1:0):
                 frame.kind==2?carry::solve(r,copy.data(),frame,guest?1:0):
                 frame.kind==1?embrace::solve(r,copy.data(),frame,guest?1:0):

@@ -10,6 +10,8 @@
 #pragma warning(push)
 #pragma warning(disable: 4244 4505 4456 4457 4706)
 #include "PreviewTexture.hpp"
+#include "PreviewMounted.hpp"
+#include <string>
 #pragma warning(pop)
 
 namespace wuwa_live_preview {
@@ -32,6 +34,13 @@ struct Request {
 inline std::atomic<std::shared_ptr<Request>> pending;
 using Receive=int(__cdecl*)(void*,const unsigned char*,int);
 using ReadFileFn=int(*)(const char*,Receive,void*);
+inline bool has_layout(int model){
+    if(model<0)return false;
+    HMODULE instance{};
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&pending),&instance))return false;
+    return FindResourceW(instance,MAKEINTRESOURCEW(300+model),MAKEINTRESOURCEW(10))!=nullptr;
+}
 struct Loader {
     using Byte=preview_native::Byte;
     std::shared_ptr<Request> active;
@@ -42,6 +51,52 @@ struct Loader {
     ULONGLONG started{},slowest{};
     int error{};
     unsigned batch{},sections{};
+    int material{},loaded{},missing{};
+    bool bulk{};
+    preview_native::MountedMip mip;
+    static int __cdecl receiveMip(void* context,const Byte* bytes,int length){
+        auto& loader=*static_cast<Loader*>(context);
+        if(!loader.bulk)return loader.mip.parse(bytes,length)?0:26;
+        auto& desc=loader.mip;
+        auto m=loader.plan->materials[loader.material];
+        if(!bytes||desc.offset>length||desc.size>length-desc.offset)return 27;
+        m.flags=desc.flags;m.modes=desc.modes.data();m.size=desc.size;
+        auto rgba=loader.active->data.get()+loader.sections+(2+512*512)*loader.material+2;
+        const auto source=bytes+desc.offset;
+        const bool ok=desc.width==512?preview_native::texture(m,source,rgba)
+            :desc.width==256?preview_native::texture<256>(m,source,rgba)
+                            :preview_native::texture<128>(m,source,rgba);
+        return ok?0:24;
+    }
+    bool mounted()const{
+        return active->model>=74&&active->model<74+int(std::size(preview_native::mountedDiffuse));
+    }
+    bool readMaterial(void (*log)(const char*)){
+        const auto& paths=preview_native::mountedDiffuse[active->model-74];
+        while(material<plan->count&&!paths[material])++material;
+        if(material==plan->count)return false;
+        const std::string path=std::string(paths[material])+(bulk?".ubulk":".uexp");
+        const auto start=GetTickCount64();
+        int result=readFile(path.c_str(),receiveMip,this);
+        slowest=(std::max)(slowest,GetTickCount64()-start);
+        if(!result&&!bulk){bulk=true;return true;}
+        // Preserve the verified UHD entry if a mounted texture header is unavailable.
+        const auto& original=plan->materials[material];
+        if(result&&!bulk&&original.file.path){
+            batch=2u<<material;
+            result=readFile(original.file.path,receive,this);
+        }
+        if(result){
+            char message[152];
+            std::snprintf(message,sizeof(message),"PREVIEW_MATERIAL model=%d section=%d bulk=%d exit=%d",
+                active->model,material,int(bulk),result);
+            log(message);
+            ++missing;
+        }else ++loaded;
+        bulk=false;
+        ++material;
+        return true;
+    }
     static const Byte* resource(int model){
         HMODULE instance{};
         if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -82,7 +137,16 @@ struct Loader {
             for(int i=0;i<plan->count;i++){
                 auto part=out+sections+(2+512*512)*i;
                 part[0]=plan->materials[i].first;
-                part[1]=plan->materials[i].file.path?plan->materials[i].count:0;
+                part[1]=plan->materials[i].count;
+                if(mounted()||!plan->materials[i].file.path){
+                    // Soft distinct porcelain/clay RGBA tones (AABBGGRR) for meshes without bundled BC7 textures.
+                    static constexpr unsigned clay_palette[]{
+                        0xFFE6EBF2u,0xFFD0D7E2u,0xFFEADCD5u,0xFFC8D2DFu,
+                        0xFFDADCE4u,0xFFC2C9D6u,0xFFEDE2DAu,0xFFCFD6E0u,
+                        0xFFDCE0E8u,0xFFC5CCD8u
+                    };
+                    std::fill_n(part+2,512*512,clay_palette[i%10]);
+                }
             }
             return 0;
         }
@@ -117,7 +181,14 @@ struct Loader {
             started=GetTickCount64();slowest=0;
             layout=resource(active->model);
             error=layout&&readFile?0:17;
-            if(!error)queue.select(&plan.emplace(layout));
+            material=loaded=missing=0;bulk=false;
+            if(!error){
+                queue.select(&plan.emplace(layout));
+                if(mounted()){
+                    if(plan->count!=8)error=28;
+                    queue.remaining=1;
+                }
+            }
         }
         if(!error){
             auto start=GetTickCount64();
@@ -128,6 +199,13 @@ struct Loader {
             });
             slowest=(std::max)(slowest,GetTickCount64()-start);
             if(queue.remaining)return;
+            if(!error&&mounted()){
+                if(batch==1){batch=0;return;}
+                if(readMaterial(log))return;
+                char summary[128];
+                std::snprintf(summary,sizeof(summary),"PREVIEW_TEXTURES model=%d loaded=%d missing=%d",active->model,loaded,missing);
+                log(summary);
+            }
         }
         char message[192]{};
         std::snprintf(message,sizeof(message),"PREVIEW_%s model=%d ms=%llu max_file_ms=%llu exit=%d",

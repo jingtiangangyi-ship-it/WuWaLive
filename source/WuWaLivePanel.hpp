@@ -10,6 +10,7 @@
 #ifdef IMGUI_VERSION_NUM
 #include "WuWaLiveAvatarAtlas.hpp"
 #include "WuWaLiveMmd.hpp"
+#include <iomanip>
 #ifdef WUWA_EMBEDDED_PREVIEW
 #include "WuWaLiveViewport.hpp"
 #endif
@@ -614,7 +615,8 @@ public:
 #ifdef WUWA_EMBEDDED_PREVIEW
         if(viewport_.open)return studio_size_==3?940.f:studio_size_==0?960.f:studio_size_==1?1180.f:1440.f;
 #endif
-        return (actor_mode_?cast_large_:(duo_mode_ && stage_expanded_)) ? 760.f : 0.f; }
+        const bool mmd_side=actor_mode_&&cast_page_==6&&project_side_open();
+        return (actor_mode_?(cast_large_||mmd_side):(duo_mode_ && stage_expanded_)) ? 760.f : 0.f; }
     #include "WuWaLiveStudioPanel.inl"
     #include "WuWaLiveActorBones.inl"
     int cast_mask_=1,cast_origin_=0,cast_zoom_=4;
@@ -623,9 +625,10 @@ public:
     wuwa_live_duo::ActorStage cast_before_;
 
     void select_cast(int i,bool toggle){
+        constexpr int N=wuwa_live_duo::ActorStage::max_actors;
         if(toggle && (cast_mask_&(1<<i)) && cast_mask_!=(1<<i)){
             cast_mask_&=~(1<<i);
-            if(actor_selection_==i)for(int k=0;k<4;++k)if(cast_mask_&(1<<k)){actor_selection_=k;break;}
+            if(actor_selection_==i)for(int k=0;k<N;++k)if(cast_mask_&(1<<k)){actor_selection_=k;break;}
         }else{
             actor_selection_=i;
             cast_mask_=(toggle?cast_mask_:0)|(1<<i);
@@ -683,7 +686,7 @@ public:
         if(ImGui::IsItemClicked(0)||ImGui::IsItemClicked(1)){
             float best=20;
             int hit=-1;
-            for(int k=0;k<4;++k)if(all&(1<<k)){
+            for(int k=0;k<wuwa_live_duo::ActorStage::max_actors;++k)if(all&(1<<k)){
                 const auto p=point(stage.actors[k]);
                 const float distance=std::hypot(mouse.x-p.x,mouse.y-p.y);
                 if(distance<best || (distance==best&&k==focus)){best=distance;hit=k;}
@@ -714,13 +717,13 @@ public:
                 draw->AddRectFilled(lo,hi,IM_COL32(77,208,225,30));
                 draw->AddRect(lo,hi,IM_COL32(77,208,225,220));
                 int mask=0;
-                for(int k=0;k<4;++k)if(all&(1<<k)){
+                for(int k=0;k<wuwa_live_duo::ActorStage::max_actors;++k)if(all&(1<<k)){
                     const auto p=point(stage.actors[k]);
                     if(p.x>=lo.x&&p.x<=hi.x&&p.y>=lo.y&&p.y<=hi.y)mask|=1<<k;
                 }
                 if(mask){
                     cast_mask_=mask;
-                    if(!(mask&(1<<actor_selection_)))for(int k=0;k<4;++k)if(mask&(1<<k)){actor_selection_=k;break;}
+                    if(!(mask&(1<<actor_selection_)))for(int k=0;k<wuwa_live_duo::ActorStage::max_actors;++k)if(mask&(1<<k)){actor_selection_=k;break;}
                 }
             }else if(!io.KeyShift && cast_before_.origin==stage.origin){
                 auto draft=cast_before_;
@@ -740,7 +743,7 @@ public:
                     }
                     draft.transform(cast_mask_,dx,dy,0,0);
                 }
-                for(int k=0;k<4;++k)if(cast_mask_&(1<<k)){
+                for(int k=0;k<wuwa_live_duo::ActorStage::max_actors;++k)if(cast_mask_&(1<<k)){
                     const auto& src=draft.actors[k];
                     auto& dst=stage.actors[k];
                     if(src.session!=dst.session)continue;
@@ -749,7 +752,7 @@ public:
             }
         }
         int first=-1,count=0;
-        for(int k=0;k<4;++k)if(cast_mask_&(1<<k)){
+        for(int k=0;k<wuwa_live_duo::ActorStage::max_actors;++k)if(cast_mask_&(1<<k)){
             if(first<0)first=k;
             else if(count==1 && (cast_mask_>>(k+1))==0){
                 const auto& a=stage.actors[first];const auto& b=stage.actors[k];
@@ -783,8 +786,9 @@ public:
         }
         const auto zoom=std::to_string(cast_zoom_)+"x";
         draw->AddText(ImVec2(bottom.x-34,top.y+6),IM_COL32(146,232,244,255),zoom.c_str());
-        for(int n=0;n<4;++n){
-            const int k=(actor_selection_+1+n)%4;
+        constexpr int N=wuwa_live_duo::ActorStage::max_actors;
+        for(int n=0;n<N;++n){
+            const int k=(actor_selection_+1+n)%N;
             const auto& a=stage.actors[k];
             if(a.model<0)continue;
             const auto p=point(a);
@@ -852,7 +856,7 @@ public:
                 continue;
             }
             int lead=focus;
-            if(!one)for(int k=0;k<4;++k)if(d.stage.actors[k].model>=0){lead=k;break;}
+            if(!one)for(int k=0;k<wuwa_live_duo::ActorStage::max_actors;++k)if(d.stage.actors[k].model>=0){lead=k;break;}
             select_cast(lead,false);
             partner_picker_open_=false;
             cast_zoom_=4;
@@ -954,9 +958,12 @@ public:
             }
         }
         if(rebuild){
+            const bool switched_model=pose_model_!=a.model;
             pose_model_=a.model;
             pose_page_=0;
             const auto keyword=cat::to_lower_ascii(pose_query_.data());
+            if(switched_model&&pose_source_<0&&pose_source_!=-2&&library.all_body(role.id,role.id).empty())
+                pose_source_=0;
             pose_choices_=pose_source_==-2?library.favorite_entries(wuwa_live_settings::store.favorites(),0):
                 library.all_body(pose_source_<0?role.id:pose_source_,role.id);
             std::erase_if(pose_choices_,[&](const auto* e){
@@ -991,7 +998,7 @@ public:
             stage.publish(i);
         }else if(selected)stage.set_motion(i,selected);
         else if(back||next||scrub)stage.seek_pose(i,time,back?-1:next?1:0);
-        else for(int k=0;k<4;++k){
+        else for(int k=0;k<wuwa_live_duo::ActorStage::max_actors;++k){
             auto& actor=stage.actors[k];
             if(actor.model<0 || (toggle && k!=i) || actor.revision!=snapshot.actors[k].revision)continue;
             const bool hold=toggle?!a.held:freeze;
@@ -1035,9 +1042,10 @@ public:
         }
         cast_mask_&=snapshot.occupied();
         cast_mask_|=1<<actor_selection_;
-        const float card=(width-18.f)/4.f;
+        constexpr int N=duo::ActorStage::max_actors;
+        const float card=(width-6.f*float(N-1))/float(N);
         int empty=-1;
-        for(int i=0;i<4;++i){
+        for(int i=0;i<N;++i){
             const auto& a=snapshot.actors[i];
             if(i)ImGui::SameLine(0,6.f);
             ImGui::PushID(i);
@@ -1074,7 +1082,6 @@ public:
         ImGui::BeginDisabled(!ready);
         if(cast_page_==3){
             draw_captures(snapshot,i,width,zh);
-            if(cast_page_==3&&ui::choice(zh?"查看玩家同台场景":"Open player scenes",false,ImVec2(width,28)))participation(true);
             ImGui::EndDisabled();
             return;
         }
@@ -1082,13 +1089,16 @@ public:
         if(occupied){
             const float item=(width-18)/4;
 #ifdef WUWA_EMBEDDED_PREVIEW
-            ImGui::BeginDisabled(!a.visible||a.length<=0);
+            const bool preview_supported=wuwa_live_preview::has_layout(model);
+            ImGui::BeginDisabled(!preview_supported||!a.visible||a.length<=0);
             if(ui::choice(zh?"3D 编辑":"3D Edit",true,ImVec2(item+18,30))){
                 if(cast_page_==4||cast_page_==2)studio_page(0);
                 bone_part_=0;partner_picker_open_=false;
                 toggle_preview(i,a.session);
             }
             ImGui::EndDisabled();
+            if(!preview_supported&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s",zh?"该新角色暂未内置 3D 预览网格":"3D preview mesh not bundled for this role yet");
 #else
             if(ui::choice(zh?"姿势":"Pose",cast_page_==2,ImVec2(item+18,30)))studio_page(2);
 #endif
@@ -1152,7 +1162,7 @@ public:
                 cast_large_=!cast_large_;
             ImGui::SameLine(0,6);
             if(ui::choice(zh?"朝向原点":"Face origin",false,ImVec2(half,26))){
-                for(int k=0;k<4;++k)if(mask&(1<<k)){
+                for(int k=0;k<duo::ActorStage::max_actors;++k)if(mask&(1<<k)){
                     auto& t=snapshot.actors[k];
                     if(t.side!=0 || t.forward!=0)t.yaw=std::atan2(-t.side,-t.forward)*57.2957795f;
                 }
@@ -1252,7 +1262,7 @@ public:
         const auto hdr_origin=ImGui::GetCursorScreenPos();
         const bool studio=actor_mode_||duo_mode_;
         if(studio){
-            ImGui::TextUnformatted(actor_mode_&&cast_page_==6?(zh?"MMD 播放器":"MMD player"):(zh?"创作工作室":"Studio"));
+            ImGui::TextUnformatted(actor_mode_&&cast_page_==6?(zh?"MMD 项目":"MMD projects"):(zh?"创作工作室":"Studio"));
             ui::muted(duo_mode_?(zh?"玩家与搭档 · 0.42.0-mmd.39":"Player · 0.42.0-mmd.39"):(zh?"自由演员 · 0.42.0-mmd.39":"Cast · 0.42.0-mmd.39"));
         }else{
             if(const auto* avatar=wuwa_live_avatars::find(status.role_id);avatar&&texture){
@@ -1265,10 +1275,10 @@ public:
             ui::muted(zh?"单人模式":"Solo");
             ImGui::EndGroup();
         }
-        ImGui::SetCursorScreenPos(ImVec2(hdr_origin.x+header_avail-278,hdr_origin.y+3));
+        ImGui::SetCursorScreenPos(ImVec2(hdr_origin.x+header_avail-(studio?188.f:121.f),hdr_origin.y+3));
         ImGui::BeginDisabled(cast_active||paired||parked_.active());
         if(ui::choice(zh?"单人":"Solo",!studio,ImVec2(56,30))){
-            actor_mode_=duo_mode_=false;cast_large_=false;partner_picker_open_=false;
+            actor_mode_=duo_mode_=false;cast_large_=false;partner_picker_open_=false;close_project_side_pane();
         }
         ImGui::EndDisabled();
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)&&studio)ImGui::SetTooltip("%s",zh?"清场后可返回单人":"Clear the stage to return to Solo");
@@ -1277,15 +1287,6 @@ public:
             actor_mode_=!paired;duo_mode_=paired;studio_page(0);
         }
         if(actor_mode_||duo_mode_){
-            ImGui::SameLine(0,5);
-            ImGui::BeginDisabled(interacting);
-            if(ui::choice(zh?"玩家参与":duo_mode_?"Player on":"Player off",duo_mode_,ImVec2(90,30)))
-                participation(!duo_mode_);
-            ImGui::EndDisabled();
-            if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("%s",interacting?
-                (zh?"请先结束互动":"End the interaction first"):duo_mode_?
-                (zh?"结束同台，返回自由布景":"End the session and return to the free cast"):
-                (zh?"暂存自由布景，使用玩家与三位搭档":"Keep this layout and use the player with up to 3 partners"));
             ImGui::SameLine(0,5);
             ImGui::BeginDisabled(interacting);
             if(ui::choice(parked_.active()?(zh?"返回":"Back"):(zh?"清场":"Clear"),false,ImVec2(62,30))){
@@ -1297,7 +1298,7 @@ public:
                     desk.stage.resume_cast(parked_);parked_={};
                     actor_mode_=true;
                 }else actor_mode_=false;
-                duo_mode_=false;cast_page_=0;cast_large_=false;partner_picker_open_=false;
+                duo_mode_=false;cast_page_=0;cast_large_=false;partner_picker_open_=false;close_project_side_pane();
             }
             ImGui::EndDisabled();
             if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("%s",interacting?
@@ -1320,16 +1321,13 @@ public:
                     studio_page(page);
             }
         }else{
-            const char* pages_zh[]{"动作","表情","电影","设置","MMD"};
-            const char* pages_en[]{"Motion","Face","Cinema","Setup","MMD"};
+            const char* pages_zh[]{"动作","表情","电影","设置"};
+            const char* pages_en[]{"Motion","Face","Cinema","Setup"};
             if(compact_page_<0||compact_page_>3)compact_page_=0;
-            for(int i=0;i<5;++i){
+            for(int i=0;i<4;++i){
                 if(i)ImGui::SameLine(0,4);
-                if(ui::tab(("##solo_page_"+std::to_string(i)).c_str(),(zh?pages_zh:pages_en)[i],compact_page_==i,(width-16)/5,true)){
-                    if(i==4){
-                        actor_mode_=true;
-                        studio_page(6);
-                    }else compact_page_=i;
+                if(ui::tab(("##solo_page_"+std::to_string(i)).c_str(),(zh?pages_zh:pages_en)[i],compact_page_==i,(width-12)/4,true)){
+                    compact_page_=i;
                     if(i==1)wuwa_live_face::editor.refresh_profiles();
                 }
             }

@@ -24,6 +24,12 @@ inline constexpr Role roles[]{
 #include "WuWaLiveStudioRoles.hpp"
 };
 
+// Only complete (role ID, mesh asset) pairs from the in-world roster qualify.
+inline std::array<std::atomic<bool>,std::size(roles)> owned_models{};
+inline bool owns_model(int index){
+    return index>=0&&index<int(std::size(roles))&&owned_models[index].load();
+}
+
 inline const Role* find_role_by_id(int role_id) {
     for (const auto& r : roles) if (r.id == role_id && !r.baseIdle) return &r;
     for (const auto& r : roles) if (r.id == role_id) return &r;
@@ -35,6 +41,9 @@ inline std::string idle_command(const Role& model){
         for(const auto& base:roles)
             if(base.id==model.id&&!base.baseIdle)
                 return "X|"+std::to_string(base.id)+"\t"+base.skeleton+"\t"+base.mesh+"\tS|"+base.idle;
+        // Story-only models without native clips borrow a FemaleM donor idle.
+        if(const auto* donor=find_role_by_id(1102))
+            return "X|"+std::to_string(donor->id)+"\t"+donor->skeleton+"\t"+donor->mesh+"\tS|"+model.idle;
     }
     return "N|S|"+std::string(model.idle);
 }
@@ -362,7 +371,7 @@ struct Scene {
                 if(!decode_track(in,tr))return false;
                 int m=0;
                 while(m<int(std::size(roles))&&roles[m].mesh!=mesh)++m;
-                if(m==int(std::size(roles)))return false;
+                if(!owns_model(m))return false;
                 seen_slot[idx]=true;
                 if(idx>0)s.extra[idx-1].active=true;
                 s.slot_model(idx)=m;
@@ -380,7 +389,7 @@ struct Scene {
             ||(version!="Duo1"&&version!="Duo2")||std::abs(s.side)>500||std::abs(s.forward)>500||
             std::abs(s.height)>300||std::abs(s.yaw)>180)return false;
         while(s.model<int(std::size(roles))&&roles[s.model].mesh!=mesh)++s.model;
-        if(s.model==int(std::size(roles)))return false;
+        if(!owns_model(s.model))return false;
         for(auto* t:{&s.main,&s.guest}) if(!decode_track(in,*t)) return false;
         bool legacyLook=false; // Consume the retired flag without reactivating saved gaze.
         if(version=="Duo2"&&(!(in>>legacyLook>>s.mirror>>s.delay)||!(s.delay>=0&&s.delay<=5)))return false;
@@ -414,6 +423,7 @@ struct SlotRuntime {
 
 // Separate from the player/guest timeline. No required lead actor.
 struct ActorStage {
+    static constexpr int max_actors=wuwa_live_dance::max_cast;
     static constexpr float extent=2000.f, elevation=1500.f;
     struct Actor {
         int model=-1, session=0, revision=0;
@@ -432,36 +442,91 @@ struct ActorStage {
         bool needs_rig() const {return editing()||(offsets.fabric&&wuwa_live_pose::fabric_supported(model));}
         bool editing() const { return held && (preview || wuwa_live_pose::has_offsets(offsets)); }
     };
-    std::array<Actor,4> actors{};
+    std::array<Actor,max_actors> actors{};
     int lead=-1,reply=-1,hand=0,kind=0,queued=-1;
+    int castCount=0;
+    std::array<int,max_actors> castSlots{-1,-1,-1,-1,-1,-1};
     int nativeCast{};
     float tempo=1;
     std::string pair_error;
-    bool involved(int i)const{return hand&&(i==lead||i==reply);}
+    bool in_cast(int i)const{
+        if(i<0||i>=max_actors)return false;
+        for(int k=0;k<castCount;++k)if(castSlots[k]==i)return true;
+        return false;
+    }
+    bool involved(int i)const{return hand&&(i==lead||i==reply||in_cast(i));}
     void finish_pair(){
         if(!hand)return;
-        const int i=lead,j=reply;
+        const int i=lead,j=reply,n=castCount;
+        const auto slots=castSlots;
         if(kind==Duet){wuwa_live_dance::player.stop();interaction_view.choice=0;}
-        nativeCast=false;hand=0;queued=-1;lead=reply=-1;
-        publish(i);if(j!=i)publish(j);
+        nativeCast=false;hand=0;queued=-1;lead=reply=-1;castCount=0;castSlots.fill(-1);
+        auto pub=[&](int slot){
+            if(slot>=0&&slot<max_actors)publish(slot);
+        };
+        if(n>0){
+            for(int k=0;k<n;++k)pub(slots[k]);
+            if(i>=0&&!std::any_of(slots.begin(),slots.begin()+n,[i](int s){return s==i;}))pub(i);
+            if(j>=0&&j!=i&&!std::any_of(slots.begin(),slots.begin()+n,[j](int s){return s==j;}))pub(j);
+        }else{
+            pub(i);if(j!=i)pub(j);
+        }
+    }
+    bool is_native_slot(int i)const{
+        if(!nativeCast||!hand||kind!=Duet)return false;
+        if(castCount>0){
+            for(int k=0;k<castCount;++k)if(castSlots[k]==i&&(nativeCast&(1<<k)))return true;
+            return false;
+        }
+        return (i==lead&&(nativeCast&1))||(i==reply&&(nativeCast&2));
+    }
+    bool play_mmd_ensemble(std::shared_ptr<const wuwa_live_dance::Ensemble> ens,int lens){
+        if(hand||!ens||ens->count<=0||ens->count>max_actors||!ens->primaryClip)return false;
+        bool used[max_actors]{};
+        for(int k=0;k<ens->count;++k){
+            const auto& m=ens->members[k];
+            if(!m.clip||m.stageSlot<0||m.stageSlot>=max_actors||used[m.stageSlot])return false;
+            if(m.groupLead<0||m.groupLead>=ens->count)return false;
+            if(m.clipSide<0||m.clipSide>=m.clip->sides())return false;
+            if((m.clipSide?m.clip->reply:m.clip->lead)!=m.model)return false;
+            if(!owns_model(m.model)||!actors[m.stageSlot].visible||actors[m.stageSlot].model!=m.model)return false;
+            used[m.stageSlot]=true;
+        }
+        const int mask=ens->nativeMask&((1<<ens->count)-1);
+        if(mask){
+            std::vector<std::string_view> nativeMeshes;
+            for(int k=0;k<ens->count;++k)
+                if(mask&(1<<k))nativeMeshes.push_back(roles[ens->members[k].model].mesh);
+            if(!wuwa_live_session::coordinator.begin_cast(nativeMeshes,GetTickCount64()))return false;
+        }
+        nativeCast=mask;
+        set_mmd_lens(lens);
+        castCount=ens->count;
+        castSlots.fill(-1);
+        for(int k=0;k<castCount;++k)castSlots[k]=ens->members[k].stageSlot;
+        lead=castSlots[0];
+        reply=castCount>=2?castSlots[1]:castSlots[0];
+        wuwa_live_dance::player.start_ensemble(std::move(ens));
+        pair_error.clear();
+        kind=Duet;hand=1;
+        for(int k=0;k<castCount;++k)publish(castSlots[k]);
+        return true;
     }
     // A solo owns just one free actor. The managed wire reuses its slot for PairB.
     bool play_mmd(int i,int j,int lens,std::shared_ptr<const wuwa_live_dance::Clip> clip){
-        if(hand||!clip||!actors[i].visible||actors[i].model!=clip->lead)return false;
+        if(hand||!clip||i<0||i>=max_actors||j<0||j>=max_actors||!owns_model(clip->lead)||(clip->sides()==2&&!owns_model(clip->reply))||!actors[i].visible||actors[i].model!=clip->lead)return false;
         if(clip->sides()==1){
             if(i!=j)return false;
         }else if(i==j||!actors[j].visible||actors[j].model!=clip->reply)return false;
-        const int mask=clip->nativeMask;
-        if(mask&&!wuwa_live_session::coordinator.begin(roles[mask==2?clip->reply:clip->lead].mesh,
-            mask==3?roles[clip->reply].mesh:"",GetTickCount64()))return false;
-        nativeCast=mask;
-        set_mmd_lens(lens);
-        wuwa_live_dance::player.start(std::move(clip));
-        pair_error.clear();
-        lead=i;reply=j;kind=Duet;hand=1;
-        publish(i);
-        if(j!=i)publish(j);
-        return true;
+        auto ens=std::make_shared<wuwa_live_dance::Ensemble>();
+        ens->count=clip->sides();
+        ens->nativeMask=clip->nativeMask;
+        ens->primaryClip=clip;
+        ens->duration=clip->duration();
+        const bool own=wuwa_live_dance::player.keepStagePlacement.load();
+        ens->members[0]={clip,0,0,0,i,clip->lead,1,own};
+        if(clip->sides()==2)ens->members[1]={clip,1,0,0,j,clip->reply,2,own};
+        return play_mmd_ensemble(std::move(ens),lens);
     }
     void play_pair(int i,int j,int action){
         if(hand){
@@ -469,7 +534,8 @@ struct ActorStage {
             publish(lead);
             return;
         }
-        if(i==j||!actors[i].visible||!actors[j].visible)return;
+        if(i<0||i>=max_actors||j<0||j>=max_actors||i==j||!actors[i].visible||!actors[j].visible)return;
+        castCount=0;castSlots.fill(-1);
         lead=i;reply=j;kind=action;hand=1;
         pair_error.clear();
         publish(i);publish(j);
@@ -478,6 +544,20 @@ struct ActorStage {
         auto& a=actors[lead];
         auto& b=actors[reply];
         if(kind==Duet){
+            auto ens=wuwa_live_dance::player.ensemble.load();
+            if(ens&&ens->count>0){
+                for(int k=0;k<ens->count;++k){
+                    const int s=ens->members[k].stageSlot;
+                    if(s<0||s>=max_actors||actors[s].model!=ens->members[k].model)return false;
+                }
+                // Keep all actor placements intact. Reply and ensemble roots transform into their group stages.
+                for(int k=1;k<ens->count;++k){
+                    ++actors[ens->members[k].stageSlot].placement;
+                    publish(ens->members[k].stageSlot);
+                }
+                if(ens->count==1){++b.placement;publish(reply);}
+                return true;
+            }
             auto clip=wuwa_live_dance::player.active.load();
             if(!clip||a.model!=clip->lead||(lead==reply?clip->sides()!=1:b.model!=clip->reply))return false;
             // Keep both actor placements intact. The reply root is transformed into the lead stage.
@@ -494,21 +574,21 @@ struct ActorStage {
     int origin=0;
     int occupied() const {
         int mask=0;
-        for(int i=0;i<4;++i)if(actors[i].model>=0)mask|=1<<i;
+        for(int i=0;i<max_actors;++i)if(actors[i].model>=0)mask|=1<<i;
         return mask;
     }
     // Apply one rigid transform to the selection. Limit the group, not each member.
     void transform(int mask,float dx,float dy,float dz,float degrees){
         float x=0,y=0,count=0;
-        for(int i=0;i<4;++i)if(mask&(1<<i)){
+        for(int i=0;i<max_actors;++i)if(mask&(1<<i)){
             x+=actors[i].side;y+=actors[i].forward;count+=1;
         }
         if(!count)return;
         x/=count;y/=count;
         const float rad=degrees*.01745329252f,c=std::cos(rad),s=std::sin(rad);
         float left=-10000,right=10000,back=-10000,front=10000;
-        std::array<float,4> side{},forward{};
-        for(int i=0;i<4;++i)if(mask&(1<<i)){
+        std::array<float,max_actors> side{},forward{};
+        for(int i=0;i<max_actors;++i)if(mask&(1<<i)){
             const auto& a=actors[i];
             side[i]=a.side+(a.side-x)*(c-1)+(a.forward-y)*s;
             forward[i]=a.forward+(a.forward-y)*(c-1)-(a.side-x)*s;
@@ -517,7 +597,7 @@ struct ActorStage {
             dz=std::clamp(dz,-elevation-a.height,elevation-a.height);
         }
         if(left>right || back>front)return;
-        for(int i=0;i<4;++i)if(mask&(1<<i)){
+        for(int i=0;i<max_actors;++i)if(mask&(1<<i)){
             auto& a=actors[i];
             a.side=side[i]+std::clamp(dx,left,right);
             a.forward=forward[i]+std::clamp(dy,back,front);
@@ -527,9 +607,9 @@ struct ActorStage {
     }
     void arrange(int mask,int preset){
         int n=0;
-        for(int i=0;i<4;++i)if(mask&(1<<i))++n;
+        for(int i=0;i<max_actors;++i)if(mask&(1<<i))++n;
         int j=0;
-        for(int i=0;i<4;++i)if(mask&(1<<i)){
+        for(int i=0;i<max_actors;++i)if(mask&(1<<i)){
             auto& a=actors[i];
             const float offset=float(j)-.5f*float(n-1);
             if(preset==0){
@@ -549,7 +629,7 @@ struct ActorStage {
         }
     }
     void apply_positions(const ActorStage& edited){
-        for(int i=0;i<4;++i){
+        for(int i=0;i<max_actors;++i){
             auto& a=actors[i];
             const auto& b=edited.actors[i];
             if(a.model<0 || a.revision!=b.revision)continue;
@@ -579,9 +659,9 @@ struct ActorStage {
     }
     // Recreate actors without recycling session IDs from a suspended cast.
     void resume_cast(const ActorStage& saved){
-        for(int i=0;i<4;++i){
+        for(int i=0;i<max_actors;++i){
             const auto& previous=saved.actors[i];
-            if(previous.model<0)continue;
+            if(!owns_model(previous.model))continue;
             assign(i,previous.model);
             auto& a=actors[i];
             a.side=previous.side;a.forward=previous.forward;a.height=previous.height;a.yaw=previous.yaw;
@@ -599,22 +679,33 @@ struct ActorStage {
         text<<"Actor\n"<<origin<<'\n'<<(a.model<0?0:a.session);
         if(a.model>=0){
             const auto& r=roles[a.model];
-            text<<'\n'<<r.id<<'\n'<<r.mesh<<'\n'<<(((i==lead&&(nativeCast&1))||(i==reply&&(nativeCast&2)))?"@Studio37":r.graph)<<'\n'<<studio_command(r,involved(i)?nullptr:wuwa_live_catalog::catalog.find_by_id(a.action))<<'\n'<<r.idle
+            text<<'\n'<<r.id<<'\n'<<r.mesh<<'\n'<<(is_native_slot(i)?"@Studio37":r.graph)<<'\n'<<studio_command(r,involved(i)?nullptr:wuwa_live_catalog::catalog.find_by_id(a.action))<<'\n'<<r.idle
                 <<'\n'<<a.side<<'\n'<<a.forward<<'\n'<<a.height<<'\n'<<a.yaw<<'\n'<<a.placement
                 <<'\n'<<a.held<<'\n'<<a.seek<<'\n'<<a.target<<'\n'<<a.step<<'\n'<<a.rate<<'\n'<<(a.editing()?1:a.needs_rig()?2:0);
             if(i==lead||a.face_effects||a.offsets.tongue[0])text<<'\n'<<a.face_effects<<'\n'<<a.trail_length<<'\n'<<a.trail_motion;
             if(i==lead||a.offsets.tongue[0])for(int v:a.offsets.tongue)text<<'\n'<<v;
-            if(i==lead&&hand)text<<'\n'<<hand<<'\n'<<kind<<'\n'<<lead+3<<'\n'<<reply+3<<'\n'<<(kind==Duet?wuwa_live_dance::player.tempo.load():tempo);
+            if(i==lead&&hand){
+                text<<'\n'<<hand<<'\n'<<kind<<'\n'<<lead+3<<'\n'<<reply+3<<'\n'<<(kind==Duet?wuwa_live_dance::player.tempo.load():tempo);
+                if(kind==Duet&&castCount>2){
+                    text<<'\n';
+                    for(int k=0;k<castCount;++k){
+                        if(k)text<<',';
+                        text<<(castSlots[k]+3);
+                    }
+                }
+            }
         }
         a.wire=text.str();
         a.expression=face_command(a);
     }
     void assign(int i,int model){
+        if(i<0||i>=max_actors)return;
+        if(model>=0&&!owns_model(model))return;
         if(involved(i))finish_pair();
         auto& a=actors[i];
         if(model>=0 && !active())++origin;
         if(a.model<0){
-            constexpr float offsets[]{-60,60,-180,180};
+            constexpr float offsets[]{-60,60,-180,180,-300,300};
             a.side=offsets[i];a.forward=210;a.height=0;a.yaw=180;
         }
         a.action.clear();
@@ -639,7 +730,7 @@ struct ActorStage {
         std::ostringstream out;
         out.imbue(std::locale::classic());
         bool advanced=false,translated=false,extended=false,effects=false,trail=false,oral=false,fine=false;
-        for(int i=0;i<4;++i)if(mask&(1<<i)){
+        for(int i=0;i<max_actors;++i)if(mask&(1<<i)){
             const auto& a=actors[i];
             oral|=a.offsets.tongue[0]!=0;
             fine|=a.offsets.tongue[2]||a.offsets.tongue[3]||a.offsets.tongue[4];
@@ -658,7 +749,7 @@ struct ActorStage {
         translated|=extended;
         advanced|=translated;
         out<<std::setprecision(9)<<(fine?(focus<0?"Stage9 ":"Pose9 "):oral?(focus<0?"Stage8 ":"Pose8 "):trail?(focus<0?"Stage7 ":"Pose7 "):effects?(focus<0?"Stage6 ":"Pose6 "):extended?(focus<0?"Stage5 ":"Pose5 "):translated?(focus<0?"Stage4 ":"Pose4 "):advanced?(focus<0?"Stage3 ":"Pose3 "):(focus<0?"Stage2 ":"Pose2 "))<<mask;
-        for(int i=0;i<4;++i)if(mask&(1<<i)){
+        for(int i=0;i<max_actors;++i)if(mask&(1<<i)){
             const auto& a=actors[i];
             if(!a.visible || a.length<=0)return {};
             const auto& r=roles[a.model];
@@ -701,7 +792,7 @@ struct ActorStage {
         in.imbue(std::locale::classic());
         std::string type;
         int mask=0;
-        if(!(in>>type>>mask)||mask<1||mask>15)return false;
+        if(!(in>>type>>mask)||mask<1||mask>=(1<<max_actors))return false;
         const bool fine=type=="Pose9"||type=="Stage9";
         const bool oral=fine||type=="Pose8"||type=="Stage8";
         const bool trail=oral||type=="Pose7"||type=="Stage7";
@@ -711,9 +802,9 @@ struct ActorStage {
         const bool advanced=translated||type=="Pose3"||type=="Stage3";
         const bool one=type=="Pose1" || type=="Pose2" || type=="Pose3" || type=="Pose4" || type=="Pose5" || type=="Pose6" || type=="Pose7" || type=="Pose8" || type=="Pose9";
         const bool joints=advanced||type=="Pose2" || type=="Stage2";
-        if(one?(mask&(mask-1))!=0:type!="Stage1" && type!="Stage2" && !advanced)return false;
+        if(one?(focus<0||focus>=max_actors||(mask&(mask-1))!=0):type!="Stage1" && type!="Stage2" && !advanced)return false;
         auto draft=*this;
-        for(int i=0;i<4;++i)if(mask&(1<<i)){
+        for(int i=0;i<max_actors;++i)if(mask&(1<<i)){
             int id=0;
             std::string mesh,action;
             float time,x,y,z,yaw,rate;
@@ -723,7 +814,7 @@ struct ActorStage {
             int model=-1;
             for(int k=0;k<int(std::size(roles));++k)
                 if(roles[k].id==id && roles[k].mesh==mesh){model=k;break;}
-            if(model<0)return false;
+            if(!owns_model(model))return false;
             const int dest=one?focus:i;
             auto& a=draft.actors[dest];
             if(one && a.model>=0){
@@ -743,7 +834,7 @@ struct ActorStage {
             if(oral){
                 auto& t=a.offsets.tongue;
                 if(!(in>>t[0]>>t[1])||t[0]<0||t[0]>100||t[1]<-100||t[1]>100||
-                   (!t[0]&&t[1])||(t[0]&&model==23))return false;
+                   (!t[0]&&t[1])||(t[0]&&(model==23||model>=74)))return false;
                 if(fine)for(int j=2;j<5;++j)if(!(in>>t[j])||t[j]<-100||t[j]>100||(!t[0]&&t[j]))return false;
             }
             a.action=action;a.side=x;a.forward=y;a.height=z;a.yaw=yaw;a.rate=rate;
@@ -799,7 +890,7 @@ struct ActorStage {
             draft.seek_pose(dest,time,0);
         }
         if(!(in>>std::ws).eof())return false;
-        if(!one)for(int i=0;i<4;++i)if(!(mask&(1<<i)) && draft.actors[i].model>=0)draft.assign(i,-1);
+        if(!one)for(int i=0;i<max_actors;++i)if(!(mask&(1<<i)) && draft.actors[i].model>=0)draft.assign(i,-1);
         *this=std::move(draft);
         return true;
     }
@@ -832,10 +923,14 @@ struct ActorStage {
             wuwa_live_session::coordinator.end();
             // A failed graph load leaves a null StudioActor with the old session ID.
             if(graphLost)++a.session;
-            nativeCast=false;
+            nativeCast=0;
             pair_error="Native session ended; using local playback";
-            publish(lead);
-            if(reply!=lead)publish(reply);
+            if(castCount>0){
+                for(int k=0;k<castCount;++k)if(castSlots[k]>=0&&castSlots[k]<max_actors)publish(castSlots[k]);
+            }else{
+                publish(lead);
+                if(reply!=lead)publish(reply);
+            }
         }
         if(revision==a.revision && a.model>=0 && session==a.session){
             if(state<0){
@@ -856,7 +951,11 @@ struct ActorStage {
                 if(kind==Duet){
                     wuwa_live_dance::player.stop();
                     nativeCast=false;
-                    if(reply!=lead)publish(reply);
+                    const int prevN=castCount;
+                    const auto prevSlots=castSlots;
+                    castCount=0;castSlots.fill(-1);
+                    for(int k=0;k<prevN;++k)if(prevSlots[k]>=0&&prevSlots[k]<max_actors&&prevSlots[k]!=i)publish(prevSlots[k]);
+                    if(reply!=lead&&reply>=0&&reply<max_actors&&(prevN==0||!std::any_of(prevSlots.begin(),prevSlots.begin()+prevN,[this](int s){return s==reply;})))publish(reply);
                 }
                 kind=queued;queued=-1;hand=1;publish(i);
             }else if(status=="HAND_DONE"||status=="HAND_LOST"||status=="HAND_RANGE"||status=="PAIR_UNAVAILABLE"){
@@ -903,13 +1002,78 @@ struct Desk {
         scene.extra[1].yaw=180.f;
     }
 
+    static int canonical_role_id(int id) noexcept {
+        if(id==1406||id==1501||id==1605)return 1309;
+        if(id==1408||id==1502||id==1604)return 1310;
+        return id;
+    }
+    static std::string canonical_mesh_leaf(std::string_view path){
+        const auto dot=path.rfind('.');
+        const auto slash=path.rfind('/');
+        const size_t start=(dot!=std::string_view::npos&&(slash==std::string_view::npos||dot>slash))
+            ?dot+1:(slash!=std::string_view::npos?slash+1:0);
+        std::string leaf(path.substr(start));
+        for(char& ch:leaf)if(ch>='A'&&ch<='Z')ch=char(ch-'A'+'a');
+        if(leaf.size()>5&&leaf.ends_with("_body"))leaf.resize(leaf.size()-5);
+        else if(leaf.size()>2&&leaf.ends_with("_1"))leaf.resize(leaf.size()-2);
+        return leaf;
+    }
+
+    // Called under the desk lock. Revoke existing actors before the next pose update.
+    void refresh_roster(std::string_view data){
+        std::array<bool,std::size(roles)> allowed{};
+        while(!data.empty()){
+            const auto end=data.find('\n');
+            const auto row=data.substr(0,end);
+            const auto tab=row.find('\t');
+            if(tab!=std::string_view::npos){
+                int rowId=0;
+                const auto idStr=row.substr(0,tab);
+                bool okId=!idStr.empty();
+                for(char c:idStr){
+                    if(c<'0'||c>'9'){okId=false;break;}
+                    rowId=rowId*10+(c-'0');
+                }
+                if(okId){
+                    const int cid=canonical_role_id(rowId);
+                    const auto leaf=canonical_mesh_leaf(row.substr(tab+1));
+                    if(!leaf.empty()){
+                        for(size_t i=0;i<std::size(roles);++i){
+                            const auto& role=roles[i];
+                            if(canonical_role_id(role.id)==cid&&canonical_mesh_leaf(role.mesh)==leaf)allowed[i]=true;
+                        }
+                    }
+                }
+            }
+            if(end==std::string_view::npos)break;
+            data.remove_prefix(end+1);
+        }
+        int first=-1;
+        for(int i=0;i<int(allowed.size());++i){
+            owned_models[i].store(allowed[i]);
+            if(first<0&&allowed[i])first=i;
+        }
+        for(int i=0;i<int(stage.actors.size());++i)
+            if(stage.actors[i].model>=0&&!owns_model(stage.actors[i].model))stage.assign(i,-1);
+        bool reset=false;
+        for(int i=0;i<max_guests;++i){
+            if(owns_model(scene.slot_model(i)))continue;
+            if(scene.slot_active(i))reset=true;
+            if(first>=0)scene.change_partner_slot(i,first);
+        }
+        if(reset){
+            enabled=false;
+            update(true);
+        }
+    }
+
     std::string build_slot_wire(int slot) const {
         const auto& r = roles[scene.slot_model(slot)];
         const auto& g = scene.slot_track(slot);
         auto* entry = wuwa_live_catalog::catalog.find_by_id(g.action);
         auto command = studio_command(r,entry);
         auto* main = wuwa_live_catalog::catalog.find_by_id(scene.main.action);
-        const bool slot_on = enabled && scene.slot_active(slot);
+        const bool slot_on = enabled && scene.slot_active(slot) && owns_model(scene.slot_model(slot));
         const int sid = slot_on ? (slot == 0 ? session : slots[slot].session) : 0;
         const bool mirror_on = scene.mirror && !g.action.empty() && g.action == scene.main.action;
         std::ostringstream out;

@@ -1,6 +1,7 @@
 #pragma once
 #include "WuWaLiveCinemaShots.hpp"
 #include "WuWaLiveSharedState.hpp"
+#include "WuWaLiveStageCamera.hpp"
 #include <atomic>
 #include <cstddef>
 #include <mutex>
@@ -53,6 +54,30 @@ public:
             director_.reset();requested_=false;
             auto feed=wuwa_live_state::bus.read_camera();feed.letterbox=feed.idle_cinema_cut_fade=0;feed.hide_hud=false;
             wuwa_live_state::bus.update_camera(feed);notify_camera_cinema_hud(false);frame.status=0;return 1;
+        }
+        if(frame.operation==2){
+            // Stage Optics query (DOF / Bloom / Vignette / HideHud) across Free / Track / Stage Director / POV!
+            const bool dof=wuwa_live_dance::opticsDofEnabled.load();
+            const float bloom=std::clamp(wuwa_live_dance::opticsBloom.load(),0.f,2.f);
+            const float vig=std::clamp(wuwa_live_dance::opticsVignette.load(),0.f,1.f);
+            const bool hideHud=wuwa_live_dance::opticsHideHud.load();
+            const bool any=dof||bloom>0.005f||vig>0.005f||hideHud;
+            frame.status=any?1:0;
+            frame.dof=dof?1u:0u;
+            const float dist=wuwa_live_dance::opticsAutoFocus.load()
+                ?wuwa_live_dance::opticsLiveFocusDist.load()
+                :wuwa_live_dance::opticsFocusDist.load();
+            frame.distance=std::clamp(dist,45.f,1500.f);
+            frame.fstop=std::clamp(wuwa_live_dance::opticsFstop.load(),0.9f,16.f);
+            // Smooth cinema bokeh radius scaled gently by aperture opening
+            const float open=std::clamp((4.5f-frame.fstop)/3.6f,0.f,1.f);
+            frame.blur_amount=dof?(0.25f+0.75f*open):0.f;
+            frame.blur_radius=dof?(1.5f+4.5f*open):0.f;
+            frame.bloom=bloom;
+            frame.vignette=vig;
+            const bool camOwnsHud=notify_camera_cinema_hud(hideHud);
+            frame.hide_hud=(hideHud&&!camOwnsHud)?1u:0u;
+            return 1;
         }
         if(!query)return 0;
         if(frame.requested&&!requested_)director_.reset();

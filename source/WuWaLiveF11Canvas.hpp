@@ -12,6 +12,7 @@ enum class Touch { no_host, preparing, ready, failed };
 using Failure = std::array<char, 320>;
 Touch touch(std::uint32_t language, Failure& failure);
 bool visible();
+void forward_pointer(HWND game,bool right,short wheel);
 bool standalone_sync(HWND game_hwnd, bool open, std::uint32_t language, const char* hotkey_hint);
 bool standalone_visible();
 bool standalone_consume_close();

@@ -12,11 +12,12 @@ namespace WuWaLive
         private static string studioStatus = "UNBOUND";
         public static string StudioBindingStatus() { return studioStatus; }
         private const int FirstActor = 3;
-        private const int MaxStudios = FirstActor + 4;
+        private const int MaxStudios = FirstActor + 6;
         private static readonly StudioActor[] studios = new StudioActor[MaxStudios];
+        private static readonly bool[] waitingStage = new bool[MaxStudios];
         private static readonly int[] studioRevisions = new int[MaxStudios];
         private static readonly int[] studioSessions = new int[MaxStudios];
-        private static readonly string[] studioReasons = new string[] { "", "", "", "", "", "", "" };
+        private static readonly string[] studioReasons = new string[] { "", "", "", "", "", "", "", "", "" };
         private static readonly Layout[] layouts = new Layout[MaxStudios];
         private static readonly StudioPairController pairController = new StudioPairController();
         private static long studioUpdate;
@@ -90,6 +91,7 @@ namespace WuWaLive
         private static void CloseSlot(int slot, string reason)
         {
             if (slot < 0 || slot >= MaxStudios) return;
+            if (slot >= FirstActor) StopExprFx(slot - FirstActor, "WuWaLiveExprFx:close_slot");
             studioReasons[slot] = reason;
             if (slot == 0) {
                 primaryFreeze = null;
@@ -103,7 +105,7 @@ namespace WuWaLive
             Trace("STUDIO_EXIT slot=" + slot + " " + reason);
         }
 
-        private static void CloseStudio(string reason,bool keepActors=false)
+        private static void CloseStudio(string reason,bool keepActors=false,bool keepWaiting=false)
         {
             firstGuestLost = false;
             primaryFreeze = null;
@@ -112,7 +114,9 @@ namespace WuWaLive
             bool any = false;
             for (int i = (keepActors?FirstActor:MaxStudios) - 1; i >= 0; --i)
             {
+                if (i >= FirstActor) StopExprFx(i - FirstActor, "WuWaLiveExprFx:close_studio");
                 studioReasons[i] = reason;
+                if(!keepWaiting)waitingStage[i] = false;
                 StudioActor current = studios[i];
                 studios[i] = null;
                 if (current != null)
@@ -143,7 +147,10 @@ namespace WuWaLive
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int MirrorBeginFn(int slot, IntPtr target, IntPtr targetAsset, int targetCount,
             IntPtr targetIndex, IntPtr targetParent, IntPtr targetPose, IntPtr targetTips, int targetUpperNeck);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void EnsembleWorldFn(int castIndex, ref HandWorld world);
         private static HandFrame handFrame;
+        private static EnsembleWorldFn ensembleWorld;
         private static StudioPoll studioPoll;
         private static StudioSlotPoll studioSlotPoll;
         private static StudioLivePose studioLivePose;
@@ -187,6 +194,12 @@ namespace WuWaLive
                 (MirrorBeginFn)Marshal.GetDelegateForFunctionPointer(bindMirror,typeof(MirrorBeginFn));
         }
 
+        public static void InitializeStudioEnsemble(IntPtr castWorld)
+        {
+            ensembleWorld = castWorld == IntPtr.Zero ? null :
+                (EnsembleWorldFn)Marshal.GetDelegateForFunctionPointer(castWorld,typeof(EnsembleWorldFn));
+        }
+
         private sealed class Layout
         {
             internal readonly string Mesh,Graph,Motion,Face,Primary,Loop,Idle;
@@ -194,6 +207,7 @@ namespace WuWaLive
             internal readonly float Side,Forward,Height,Yaw,Rate,Time,MainTime;
             internal readonly bool Snap,Paused,MainPaused,Mirror,Automatic,BoneEdit;
             internal readonly int Kind,PairA,PairB;
+            internal readonly int[] EnsembleSlots;
             internal readonly float PairDistance,PairYaw;
             // Indexed by the session-only interaction IDs in WuWaLiveInteraction.hpp.
             private static readonly string[] actionNames={"HAND","HUG","CARRY","PIGGYBACK","BACK_HUG","HEAD_PAT","HIGH_FIVE","PARTNER_LIFT","DANCE_DIP","SHAKE","TALK","DUET"};
@@ -201,8 +215,18 @@ namespace WuWaLive
             internal static readonly float[] holdStarts={1.93f,3.2f,3.5f,3.45f,2.52f,2.10f,1.21f,2.96f,2.83f,1.06f,1.48f,.5f};
             private static readonly float[] releaseEnds={1.33f,2.05f,3.25f,3.2f,1.96f,1.92f,.9f,2.96f,2.8f,1.08f,1.20f,0f};
             // A solo uses the lead slot twice on the existing wire. Acquire only one evaluation.
-            internal bool SoloDance {get{return Kind==11 && PairA>=FirstActor && PairA==PairB;}}
-            internal string ActionName {get{return SoloDance?"SOLO_MMD":actionNames[Kind];}}
+            internal bool SoloDance {get{return Kind==11 && PairA>=FirstActor && PairA==PairB && EnsembleSlots==null;}}
+            internal int CastCount {get{return EnsembleSlots!=null?EnsembleSlots.Length:Hand==0?0:SoloDance?1:2;}}
+            internal int CastSlot(int index){return EnsembleSlots!=null?(index>=0&&index<EnsembleSlots.Length?EnsembleSlots[index]:-99):(index==0?PairA:index==1?PairB:-99);}
+            internal bool CastContains(int slot){
+                if(Hand==0)return false;
+                if(EnsembleSlots!=null){
+                    for(int k=0;k<EnsembleSlots.Length;++k)if(EnsembleSlots[k]==slot)return true;
+                    return false;
+                }
+                return PairA==slot||PairB==slot;
+            }
+            internal string ActionName {get{return SoloDance?"SOLO_MMD":EnsembleSlots!=null?"ENSEMBLE_MMD":actionNames[Kind];}}
             internal float ReleaseEnd {get{return releaseEnds[Kind];}}
             internal string Phase(float time,float release)
             {
@@ -231,6 +255,19 @@ namespace WuWaLive
                     if(a.Length>=32){
                         Hand=int.Parse(a[27]);Kind=int.Parse(a[28]);
                         PairA=int.Parse(a[29]);PairB=int.Parse(a[30]);InteractionRate=Number(a[31]);
+                        if(Kind==11&&a.Length>32&&!string.IsNullOrEmpty(a[32])){
+                            var parts=a[32].Split(',');
+                            if(parts.Length>=2&&parts.Length<=6){
+                                var slots=new int[parts.Length];
+                                bool ok=true;
+                                for(int k=0;k<parts.Length;++k){
+                                    int v;
+                                    if(!int.TryParse(parts[k],out v)||v<FirstActor||v>=MaxStudios){ok=false;break;}
+                                    slots[k]=v;
+                                }
+                                if(ok)EnsembleSlots=slots;
+                            }
+                        }
                     }
                     BoneEdit=a[18]=="2"||(Paused&&a[18]=="1");
                     return;
@@ -302,6 +339,7 @@ namespace WuWaLive
             if(studioPoll==null && studioSlotPoll==null)return;
             try {
                 ++studioUpdate;
+                if(studioApi!=null)studioApi.RefreshRoster(now);
                 float position,duration;
                 if(blocked==null&&!walking)PrimaryTimeline(out position,out duration);
                 else {position=-1;duration=0;}
@@ -312,13 +350,15 @@ namespace WuWaLive
                 }
                 if(blocked==null&&studioApi!=null&&stageGuide!=null)studioApi.PublishGuide(now);
                 int slotCount = studioSlotPoll != null ? MaxStudios : 1;
+                bool transient=studioApi!=null && (blocked=="FIRST_PERSON" || blocked=="CINEMA" || blocked=="POSE" ||
+                    blocked=="POSITION_STATE" || blocked=="MOVE_STATE" || blocked=="MOVE_SPEED" || blocked=="MOVE_INPUT");
                 if(studioLivePose!=null && studioApi!=null && blocked==null){
                     for(int i=0;i<FirstActor;++i)
                         if(studios[i]!=null)studios[i].PublishLivePose();
                 }
                 for(int slot=0;slot<slotCount;++slot){
                     StudioActor actor = studios[slot];
-                    int state = actor==null ? -1 : (actor.Ready?1:0) | (walking?2:0) | (actor.Away?4:0);
+                    int state = actor==null ? (waitingStage[slot]?0:-1) : (actor.Ready?1:0) | (walking?2:0) | (actor.Away?4:0);
                     // Keep the shared timeline alive for surviving guests, independently of pair status text.
                     if(slot==0 && firstGuestLost)state=8 | (walking?2:0);
                     float posArg = slot==0 ? position : -1f;
@@ -330,13 +370,17 @@ namespace WuWaLive
                         : studioPoll(studioRevisions[0],studioSessions[0],state,posArg,durArg,
                             actor==null?-1:actor.Position,actor==null?0:actor.Length,buffers.Duo,buffers.DuoFace,
                             buffers.Write(9,studioReasons[0]));
-                    if(rev!=studioRevisions[slot]){
+                    bool resume=waitingStage[slot] && blocked==null && studioApi!=null;
+                    if(rev!=studioRevisions[slot] || resume){
+                        Layout next=rev==studioRevisions[slot]?layouts[slot]:new Layout(buffers.ReadInputAt(buffers.Duo),buffers.ReadInputAt(buffers.DuoFace));
                         studioRevisions[slot]=rev;
-                        Layout next=new Layout(buffers.ReadInputAt(buffers.Duo),buffers.ReadInputAt(buffers.DuoFace));
-                        if(next.Session!=studioSessions[slot]||
+                        if(resume || next.Session!=studioSessions[slot]||
                             (slot>=FirstActor&&studios[slot]!=null&&studios[slot].NativeGraph!=(next.Graph=="@Studio37"))){
                             CloseSlot(slot,"SWITCH");
                             studioSessions[slot]=next.Session;
+                            waitingStage[slot]=slot>=FirstActor && next.Session!=0 && transient;
+                            if(slot>=FirstActor && next.Session!=0)
+                                Trace("STAGE_REQUEST slot="+slot+" role="+next.Id+" status="+(blocked??(studioApi==null?studioStatus:"READY")));
                             if(slot==0)primarySeek=primaryTransport=0;
                             if(studioSessions[slot]!=0&&blocked==null&&studioApi!=null){
                                 studioReasons[slot]="";
@@ -360,7 +404,7 @@ namespace WuWaLive
                     if(castActive){pairController.StopPair();castActive=false;}
                     return;
                 }
-                if(blocked!=null||studioApi==null){CloseStudio(blocked??studioStatus);return;}
+                if(blocked!=null||studioApi==null){CloseStudio(blocked??studioStatus,false,transient);return;}
                 for(int i=0;i<slotCount;++i){
                     if(studios[i]!=null)studios[i].Tick(now,crossEffects);
                 }
@@ -369,8 +413,14 @@ namespace WuWaLive
                     Layout candidate=layouts[i];
                     if(candidate==null||candidate.Hand==0||candidate.PairA!=i)continue;
                     int other=candidate.PairB;
-                    if(other>=FirstActor&&other<MaxStudios&&(other!=i||candidate.SoloDance)&&studios[i]!=null&&studios[other]!=null)
-                        cast=candidate;
+                    bool ok=other>=FirstActor&&other<MaxStudios&&(other!=i||candidate.SoloDance)&&studios[i]!=null&&studios[other]!=null;
+                    if(ok&&candidate.EnsembleSlots!=null){
+                        for(int k=0;k<candidate.EnsembleSlots.Length;++k){
+                            int s=candidate.EnsembleSlots[k];
+                            if(s<FirstActor||s>=MaxStudios||studios[s]==null){ok=false;break;}
+                        }
+                    }
+                    if(ok)cast=candidate;
                     break;
                 }
                 if(cast==null&&castActive){
@@ -391,6 +441,7 @@ namespace WuWaLive
                     if(!suspendInteraction)pairController.Tick(now,master);
                 }
             }catch(Exception error){
+                if(studioApi!=null)studioApi.ClearRoster();
                 Trace(Describe("STUDIO_FAILED",error));
                 CloseStudio("FAILED "+error.Message);
             }
@@ -623,6 +674,9 @@ namespace WuWaLive
         private static float[] DropPath(string path)
         {
             switch(path.Substring(path.LastIndexOf('.')+1)){
+                case "R2T1AnnaMd10011":return new float[]{1.4739f,-6.1787f,3.0048f,1.3050f,-6.1919f,3.0023f,1.1361f,-6.1949f,2.9949f,0.9671f,-6.2078f,2.9824f,0.7982f,-6.2275f,2.9649f,0.6293f,-6.2219f,2.9425f,0.4603f,-6.2334f,2.9150f,0.2914f,-6.2360f,2.8826f,0.1225f,-6.2320f,2.8452f,-0.0465f,-6.2213f,2.8028f,-0.2154f,-6.2174f,2.7554f,-0.3843f,-6.1875f,2.7030f,-0.5533f,-6.1825f,2.6457f,-0.7222f,-6.0920f,2.5833f,-0.8911f,-6.0544f,2.5160f,-1.0601f,-5.9869f,2.4436f,-1.2290f,-5.9493f,2.3663f,-1.3980f,-5.9308f,2.2840f,-1.5669f,-5.9076f,2.1967f,-1.7358f,-5.9026f,2.1044f,-1.9048f,-5.8185f,2.0071f,-2.0737f,-5.7594f,1.9049f,-2.2426f,-5.8232f,1.7976f,-2.4116f,-5.7679f,1.6854f,-2.5805f,-5.7173f,1.5681f,-2.7494f,-5.7993f,1.4459f,-2.9184f,-5.6846f,1.3187f,-3.0873f,-5.6439f,1.1865f,-3.2562f,-5.7601f,1.0493f,-3.4252f,-5.8755f,0.9072f,-3.5941f,-5.7966f,0.7600f,-3.7630f,-5.8557f,0.6079f,-3.9320f,-5.7189f,0.4507f,1.4739f,-6.1787f,-3.0048f,1.3050f,-6.1919f,-3.0023f,1.1361f,-6.1949f,-2.9948f,0.9671f,-6.2078f,-2.9823f,0.7982f,-6.2275f,-2.9649f,0.6293f,-6.2219f,-2.9424f,0.4603f,-6.2335f,-2.9150f,0.2914f,-6.2360f,-2.8826f,0.1225f,-6.2320f,-2.8452f,-0.0465f,-6.2213f,-2.8028f,-0.2154f,-6.2174f,-2.7554f,-0.3843f,-6.1875f,-2.7030f,-0.5533f,-6.1825f,-2.6456f,-0.7222f,-6.0920f,-2.5833f,-0.8911f,-6.0544f,-2.5159f,-1.0601f,-5.9869f,-2.4436f,-1.2290f,-5.9493f,-2.3663f,-1.3980f,-5.9308f,-2.2840f,-1.5669f,-5.9076f,-2.1967f,-1.7358f,-5.9026f,-2.1044f,-1.9048f,-5.8185f,-2.0071f,-2.0737f,-5.7594f,-1.9048f,-2.2426f,-5.8232f,-1.7976f,-2.4116f,-5.7679f,-1.6854f,-2.5805f,-5.7173f,-1.5681f,-2.7494f,-5.7993f,-1.4459f,-2.9184f,-5.6846f,-1.3187f,-3.0873f,-5.6439f,-1.1865f,-3.2562f,-5.7601f,-1.0493f,-3.4252f,-5.8755f,-0.9072f,-3.5941f,-5.7966f,-0.7600f,-3.7630f,-5.8557f,-0.6079f,-3.9320f,-5.7189f,-0.4507f};
+                case "R2T1LuxierMd10011":return new float[]{3.0282f,-5.7880f,3.2114f,2.8776f,-5.8328f,3.2088f,2.7269f,-5.8452f,3.2008f,2.5762f,-5.8737f,3.1875f,2.4256f,-5.8811f,3.1688f,2.2749f,-5.9409f,3.1448f,2.1243f,-5.9508f,3.1155f,1.9736f,-5.9265f,3.0808f,1.8229f,-5.9380f,3.0408f,1.6723f,-5.9328f,2.9955f,1.5216f,-5.9055f,2.9449f,1.3710f,-5.8947f,2.8889f,1.2203f,-5.8896f,2.8276f,1.0696f,-5.8577f,2.7609f,0.9190f,-5.8580f,2.6890f,0.7683f,-5.8128f,2.6117f,0.6177f,-5.7991f,2.5290f,0.4670f,-5.7318f,2.4410f,0.3163f,-5.7177f,2.3477f,0.1657f,-5.6687f,2.2491f,0.0150f,-5.6330f,2.1451f,-0.1356f,-5.5281f,2.0358f,-0.2863f,-5.4799f,1.9212f,-0.4369f,-5.4658f,1.8013f,-0.5876f,-5.4597f,1.6760f,-0.7383f,-5.4251f,1.5454f,-0.8889f,-5.3523f,1.4094f,-1.0396f,-5.2411f,1.2681f,-1.1902f,-5.1915f,1.1215f,-1.3409f,-5.1976f,0.9695f,-1.4916f,-5.0756f,0.8123f,-1.6422f,-5.2168f,0.6497f,-1.7929f,-5.1972f,0.4817f,3.0282f,-5.7890f,-3.1792f,2.8776f,-5.8348f,-3.1766f,2.7269f,-5.8494f,-3.1686f,2.5762f,-5.8796f,-3.1554f,2.4256f,-5.8864f,-3.1370f,2.2749f,-5.9425f,-3.1132f,2.1243f,-5.9522f,-3.0842f,1.9736f,-5.9495f,-3.0499f,1.8229f,-5.9398f,-3.0103f,1.6723f,-5.9352f,-2.9654f,1.5216f,-5.9078f,-2.9153f,1.3710f,-5.8967f,-2.8599f,1.2203f,-5.8904f,-2.7992f,1.0696f,-5.8606f,-2.7332f,0.9190f,-5.8596f,-2.6620f,0.7683f,-5.8480f,-2.5854f,0.6177f,-5.7995f,-2.5036f,0.4670f,-5.7322f,-2.4165f,0.3163f,-5.6778f,-2.3242f,0.1657f,-5.6836f,-2.2265f,0.0150f,-5.6009f,-2.1236f,-0.1356f,-5.5804f,-2.0154f,-0.2863f,-5.4827f,-1.9019f,-0.4369f,-5.4675f,-1.7832f,-0.5876f,-5.4615f,-1.6591f,-0.7383f,-5.4261f,-1.5298f,-0.8889f,-5.3535f,-1.3952f,-1.0396f,-5.3394f,-1.2554f,-1.1902f,-5.1958f,-1.1102f,-1.3409f,-5.1991f,-0.9598f,-1.4916f,-5.0758f,-0.8041f,-1.6422f,-5.2201f,-0.6431f,-1.7929f,-5.1967f,-0.4769f};
+                case "R2T1AimoxishiMd10011":return new float[]{3.4511f,-5.8040f,2.9831f,3.2860f,-5.9117f,2.9806f,3.1210f,-6.0173f,2.9732f,2.9559f,-6.1082f,2.9608f,2.7909f,-6.1239f,2.9435f,2.6258f,-6.2127f,2.9212f,2.4608f,-6.2237f,2.8940f,2.2957f,-6.2584f,2.8618f,2.1307f,-6.3093f,2.8246f,1.9656f,-6.3121f,2.7825f,1.8005f,-6.3231f,2.7355f,1.6355f,-6.3641f,2.6835f,1.4704f,-6.3435f,2.6265f,1.3054f,-6.3486f,2.5646f,1.1403f,-6.3429f,2.4978f,0.9753f,-6.3399f,2.4260f,0.8102f,-6.3261f,2.3492f,0.6452f,-6.3233f,2.2675f,0.4801f,-6.3171f,2.1808f,0.3150f,-6.3168f,2.0892f,0.1500f,-6.2997f,1.9926f,-0.0151f,-6.3295f,1.8911f,-0.1801f,-6.2949f,1.7846f,-0.3452f,-6.2499f,1.6732f,-0.5102f,-6.2663f,1.5568f,-0.6753f,-6.3171f,1.4355f,-0.8403f,-6.2654f,1.3092f,-1.0054f,-6.2916f,1.1780f,-1.1705f,-6.3536f,1.0418f,-1.3355f,-6.2693f,0.9006f,-1.5006f,-6.3421f,0.7545f,-1.6656f,-6.2811f,0.6035f,-1.8307f,-6.1721f,0.4475f,3.4512f,-5.9046f,-2.9823f,3.2861f,-5.9993f,-2.9798f,3.1211f,-6.0936f,-2.9724f,2.9560f,-6.1082f,-2.9600f,2.7909f,-6.1240f,-2.9427f,2.6259f,-6.2128f,-2.9204f,2.4608f,-6.2238f,-2.8932f,2.2958f,-6.2586f,-2.8610f,2.1307f,-6.3094f,-2.8239f,1.9657f,-6.3123f,-2.7818f,1.8006f,-6.3233f,-2.7348f,1.6355f,-6.3642f,-2.6828f,1.4705f,-6.3437f,-2.6258f,1.3054f,-6.3487f,-2.5640f,1.1404f,-6.3431f,-2.4971f,0.9753f,-6.3400f,-2.4253f,0.8102f,-6.3262f,-2.3486f,0.6452f,-6.3234f,-2.2669f,0.4801f,-6.3171f,-2.1802f,0.3151f,-6.3169f,-2.0886f,0.1500f,-6.2998f,-1.9921f,-0.0150f,-6.3295f,-1.8906f,-0.1801f,-6.2950f,-1.7842f,-0.3452f,-6.2500f,-1.6728f,-0.5102f,-6.2664f,-1.5564f,-0.6753f,-6.3172f,-1.4351f,-0.8403f,-6.2654f,-1.3088f,-1.0054f,-6.2916f,-1.1776f,-1.1704f,-6.3537f,-1.0415f,-1.3355f,-6.2693f,-0.9004f,-1.5006f,-6.3422f,-0.7543f,-1.6656f,-6.2811f,-0.6033f,-1.8307f,-6.1721f,-0.4473f};
                 case "R2T1SanhuaMd10011":return new float[]{4.285f,-5.185f,3.466f,4.099f,-5.323f,3.463f,3.912f,-5.419f,3.454f,3.726f,-5.513f,3.438f,3.540f,-5.585f,3.415f,3.354f,-5.653f,3.387f,3.168f,-5.708f,3.352f,2.982f,-5.766f,3.310f,2.796f,-5.815f,3.263f,2.610f,-5.860f,3.209f,2.424f,-5.907f,3.148f,2.238f,-5.942f,3.081f,2.052f,-5.970f,3.008f,1.866f,-6.001f,2.929f,1.679f,-6.028f,2.843f,1.493f,-6.058f,2.750f,1.307f,-6.082f,2.652f,1.121f,-6.102f,2.547f,0.935f,-6.116f,2.435f,0.749f,-6.134f,2.318f,0.563f,-6.144f,2.194f,0.377f,-6.161f,2.063f,0.191f,-6.177f,1.926f,0.005f,-6.186f,1.783f,-0.181f,-6.211f,1.633f,-0.367f,-6.245f,1.478f,-0.554f,-6.272f,1.315f,-0.740f,-6.321f,1.147f,-0.926f,-6.383f,0.972f,-1.112f,-6.441f,0.790f,-1.298f,-6.505f,0.603f,-1.484f,-6.572f,0.408f,-1.670f,-6.550f,0.208f,4.285f,-5.185f,-3.466f,4.099f,-5.323f,-3.463f,3.912f,-5.419f,-3.454f,3.726f,-5.513f,-3.438f,3.540f,-5.585f,-3.415f,3.354f,-5.653f,-3.387f,3.168f,-5.708f,-3.352f,2.982f,-5.766f,-3.310f,2.796f,-5.815f,-3.263f,2.610f,-5.860f,-3.209f,2.424f,-5.907f,-3.148f,2.238f,-5.942f,-3.081f,2.052f,-5.970f,-3.008f,1.866f,-6.001f,-2.929f,1.679f,-6.028f,-2.843f,1.493f,-6.058f,-2.750f,1.307f,-6.082f,-2.652f,1.121f,-6.102f,-2.547f,0.935f,-6.116f,-2.435f,0.749f,-6.134f,-2.318f,0.563f,-6.144f,-2.194f,0.377f,-6.161f,-2.063f,0.191f,-6.177f,-1.926f,0.005f,-6.186f,-1.783f,-0.181f,-6.211f,-1.633f,-0.367f,-6.245f,-1.478f,-0.554f,-6.272f,-1.315f,-0.740f,-6.321f,-1.147f,-0.926f,-6.383f,-0.972f,-1.112f,-6.440f,-0.790f,-1.298f,-6.505f,-0.603f,-1.484f,-6.572f,-0.408f,-1.670f,-6.550f,-0.208f};
                 case "R2T1SanhuaMd20011":return new float[]{4.285f,-5.185f,3.466f,4.099f,-5.323f,3.463f,3.912f,-5.419f,3.454f,3.726f,-5.513f,3.438f,3.540f,-5.585f,3.415f,3.354f,-5.653f,3.387f,3.168f,-5.708f,3.352f,2.982f,-5.766f,3.310f,2.796f,-5.815f,3.263f,2.610f,-5.860f,3.209f,2.424f,-5.907f,3.148f,2.238f,-5.942f,3.081f,2.052f,-5.970f,3.008f,1.866f,-6.001f,2.929f,1.679f,-6.028f,2.843f,1.493f,-6.058f,2.750f,1.307f,-6.082f,2.652f,1.121f,-6.102f,2.547f,0.935f,-6.116f,2.435f,0.749f,-6.134f,2.318f,0.563f,-6.144f,2.194f,0.377f,-6.161f,2.063f,0.191f,-6.177f,1.926f,0.005f,-6.186f,1.783f,-0.181f,-6.211f,1.633f,-0.367f,-6.245f,1.478f,-0.554f,-6.272f,1.315f,-0.740f,-6.321f,1.147f,-0.926f,-6.383f,0.972f,-1.112f,-6.441f,0.790f,-1.298f,-6.505f,0.603f,-1.484f,-6.572f,0.408f,-1.670f,-6.550f,0.208f,4.285f,-5.185f,-3.466f,4.099f,-5.323f,-3.463f,3.912f,-5.419f,-3.454f,3.726f,-5.513f,-3.438f,3.540f,-5.585f,-3.415f,3.354f,-5.653f,-3.387f,3.168f,-5.708f,-3.352f,2.982f,-5.766f,-3.310f,2.796f,-5.815f,-3.263f,2.610f,-5.860f,-3.209f,2.424f,-5.907f,-3.148f,2.238f,-5.942f,-3.081f,2.052f,-5.970f,-3.008f,1.866f,-6.001f,-2.929f,1.679f,-6.028f,-2.843f,1.493f,-6.058f,-2.750f,1.307f,-6.082f,-2.652f,1.121f,-6.102f,-2.547f,0.935f,-6.116f,-2.435f,0.749f,-6.134f,-2.318f,0.563f,-6.144f,-2.194f,0.377f,-6.161f,-2.063f,0.191f,-6.177f,-1.926f,0.005f,-6.186f,-1.783f,-0.181f,-6.211f,-1.633f,-0.367f,-6.245f,-1.478f,-0.554f,-6.272f,-1.315f,-0.740f,-6.321f,-1.147f,-0.926f,-6.383f,-0.972f,-1.112f,-6.440f,-0.790f,-1.298f,-6.505f,-0.603f,-1.484f,-6.572f,-0.408f,-1.670f,-6.550f,-0.208f};
                 case "R2T1BaiLianMd10011":return new float[]{2.417f,-5.053f,3.924f,2.228f,-5.133f,3.920f,2.039f,-5.207f,3.909f,1.850f,-5.273f,3.891f,1.660f,-5.327f,3.866f,1.471f,-5.356f,3.834f,1.282f,-5.387f,3.794f,1.093f,-5.394f,3.747f,0.903f,-5.415f,3.693f,0.714f,-5.431f,3.632f,0.525f,-5.433f,3.563f,0.336f,-5.438f,3.488f,0.147f,-5.437f,3.405f,-0.043f,-5.432f,3.315f,-0.232f,-5.416f,3.218f,-0.421f,-5.396f,3.113f,-0.610f,-5.383f,3.002f,-0.800f,-5.356f,2.883f,-0.989f,-5.331f,2.757f,-1.178f,-5.300f,2.623f,-1.367f,-5.270f,2.483f,-1.557f,-5.259f,2.335f,-1.746f,-5.252f,2.180f,-1.935f,-5.256f,2.018f,-2.124f,-5.276f,1.849f,-2.313f,-5.302f,1.672f,-2.503f,-5.338f,1.489f,-2.692f,-5.379f,1.298f,-2.881f,-5.426f,1.100f,-3.070f,-5.460f,0.895f,-3.260f,-5.497f,0.682f,-3.449f,-5.547f,0.462f,-3.638f,-5.577f,0.235f,2.417f,-5.053f,-3.923f,2.228f,-5.133f,-3.920f,2.039f,-5.207f,-3.909f,1.850f,-5.274f,-3.891f,1.660f,-5.327f,-3.866f,1.471f,-5.364f,-3.833f,1.282f,-5.387f,-3.793f,1.093f,-5.394f,-3.747f,0.903f,-5.415f,-3.693f,0.714f,-5.431f,-3.631f,0.525f,-5.433f,-3.563f,0.336f,-5.438f,-3.487f,0.147f,-5.437f,-3.405f,-0.043f,-5.431f,-3.315f,-0.232f,-5.416f,-3.217f,-0.421f,-5.396f,-3.113f,-0.610f,-5.383f,-3.001f,-0.800f,-5.356f,-2.882f,-0.989f,-5.331f,-2.756f,-1.178f,-5.299f,-2.623f,-1.367f,-5.270f,-2.483f,-1.557f,-5.259f,-2.335f,-1.746f,-5.252f,-2.180f,-1.935f,-5.256f,-2.018f,-2.124f,-5.276f,-1.849f,-2.313f,-5.302f,-1.672f,-2.503f,-5.337f,-1.489f,-2.692f,-5.379f,-1.298f,-2.881f,-5.426f,-1.100f,-3.070f,-5.460f,-0.894f,-3.260f,-5.496f,-0.682f,-3.449f,-5.547f,-0.462f,-3.638f,-5.577f,-0.235f};
@@ -704,6 +758,9 @@ namespace WuWaLive
         private static float[] TearFit(string path)
         {
             switch(path.Substring(path.LastIndexOf('.')+1)){
+                case "R2T1AnnaMd10011":return new float[]{3.0048f,6.1787f,1.4739f,6.2687f,22.1884f,0.2919f,-3.0048f,6.1787f,1.4739f,6.2687f,22.1880f,0.2919f};
+                case "R2T1LuxierMd10011":return new float[]{3.2114f,5.7880f,3.0282f,5.8780f,26.5736f,0.2603f,-3.1792f,5.7890f,3.0282f,5.8790f,26.2662f,0.2603f};
+                case "R2T1AimoxishiMd10011":return new float[]{2.9831f,5.8040f,3.4511f,5.8940f,22.4568f,0.2852f,-2.9823f,5.9046f,3.4512f,5.9946f,22.4491f,0.2852f};
                 case "R2T1SanhuaMd10011":return new float[]{3.4663f,5.1104f,4.2846f,5.2080f,19.2379f,0.3162f,-3.4663f,5.1104f,4.2846f,5.2081f,19.2379f,0.3162f};
                 case "R2T1SanhuaMd20011":return new float[]{3.4663f,5.1104f,4.2846f,5.2080f,19.2379f,0.3162f,-3.4663f,5.1104f,4.2846f,5.2081f,19.2379f,0.3162f};
                 case "R2T1BaiLianMd10011":return new float[]{3.9236f,4.9785f,2.4174f,5.0820f,9.3432f,0.3025f,-3.9231f,4.9785f,2.4174f,5.0825f,9.3428f,0.3025f};
@@ -823,6 +880,8 @@ namespace WuWaLive
             private long sampleAt;
             private bool seekMedia,mediaDisabled;
 
+            internal object Owner { get { return owner; } }
+            internal Player TargetPresentation { get { return presentation; } }
             internal object Component { get { return component; } }
             internal object MeshAsset { get { return mesh == null ? null : mesh.ReadyAsset; } }
             internal object AnimInstance { get { return anim; } }
@@ -849,6 +908,7 @@ namespace WuWaLive
             internal void Load(long now)
             {
                 if(resource==null)throw new InvalidOperationException("STUDIO_NO_RESOURCE");
+                studioApi.RequireOwned(role);
                 Trace("STUDIO_LOAD slot="+Slot+" role="+role.Id+" mesh="+role.Mesh);
                 mesh=new CrossLoad(crossApi.MeshType,role.Mesh);
                 mesh.Start(crossApi,resource);
@@ -863,7 +923,7 @@ namespace WuWaLive
                 }
                 // A graphless target needs a single-node instance before retargeting.
                 // Keep it hidden at frame zero. Only the requested track can reveal it.
-                LoadMotion(studioGraph!=null?"N|S|"+role.Idle:graph==null&&role.Motion.StartsWith("X|",StringComparison.Ordinal)?"N|S|"+role.Idle:role.Motion,now);
+                LoadMotion(studioGraph!=null?"N|S|"+role.Idle:graph==null&&role.Motion.StartsWith("X|"+role.Id+"\t",StringComparison.Ordinal)?"N|S|"+role.Idle:role.Motion,now);
             }
 
             private void CancelIncoming()
@@ -907,6 +967,7 @@ namespace WuWaLive
 
             private void Create()
             {
+                studioApi.RequireOwned(role);
                 object actor=api.NativeActor(player.Actor);
                 owner=crossApi.SpawnOwner(actor);
                 if(!ValidObject(owner))throw new InvalidOperationException("STUDIO_NO_OWNER");
@@ -928,6 +989,7 @@ namespace WuWaLive
                     MeshComponent=component,Skeleton=api.MeshSkeleton(mesh.ReadyAsset) };
                 presentation.SkeletonPath=api.SkeletonPathName(presentation.Skeleton);
                 channels=ReadChannels(mesh.ReadyAsset);
+                if(graph==null)Trace("STUDIO_TARGET slot="+Slot+" role="+role.Id+" instance="+(ValidObject(anim)?anim.GetType().Name:"none"));
                 if(Slot<FirstActor&&channels!=null&&reportFaceSchema!=null){
                     string[] list=new string[channels.Count];channels.Keys.CopyTo(list,0);Array.Sort(list,StringComparer.Ordinal);
                     reportFaceSchema(-role.Id,Slot,buffers.Write(7,role.Mesh),buffers.Write(8,string.Join("\n",list)));
@@ -993,7 +1055,7 @@ namespace WuWaLive
                     api.SkeletonPathName(skeleton),skeleton);
                 if(reject!=null)throw new InvalidOperationException(reject);
                 if(owner==null)Create();
-                playingAsset=asset;
+                playingAsset=asset;refreshReported=false;
                 Length=api.SequenceLength(asset);
                 if(borrowed!=null){
                     if(ValidObject(montage)&&ValidObject(slot)){
@@ -1067,7 +1129,8 @@ namespace WuWaLive
             }
             private void Face()
             {
-                if(channels==null||!ValidObject(anim))return;
+                if(channels==null||!ValidObject(component))return;
+                bool animValid=ValidObject(anim);
                 if(expression!=CurrentLayout.Face){
                     expression=CurrentLayout.Face;
                     for(int i=0;i<count;++i)Write(names[i],0);
@@ -1077,16 +1140,17 @@ namespace WuWaLive
                         count=BuildRecipe(expression,channels,Capabilities(channels),out id,out blink,out keys);
                         Array.Copy(recipeMorphNames,names,count);Array.Copy(recipeMorphWeights,weights,count);
                     }
+
                 }
                 for(int i=0;i<count;++i){
-                    api.SetAnimMorph(anim,names[i],weights[i]);
+                    if(animValid)api.SetAnimMorph(anim,names[i],weights[i]);
                     if(weights[i]>0f)api.SetMeshMorph(component,names[i],weights[i],true);
                 }
             }
             private void Write(object name,float value)
             {
-                api.SetAnimMorph(anim,name,value);
-                api.SetMeshMorph(component,name,value,true);
+                if(ValidObject(anim))api.SetAnimMorph(anim,name,value);
+                if(ValidObject(component))api.SetMeshMorph(component,name,value,true);
             }
             private void TickMedia(bool enabled)
             {
@@ -1111,6 +1175,7 @@ namespace WuWaLive
                 else api.SetPosition(slot,montage,time);
             }
 
+            private bool refreshReported;
             // Keep the normal engine clock while it advances. Correct only an observed stall.
             private float Advance(long now,object proxy,float position)
             {
@@ -1135,7 +1200,10 @@ namespace WuWaLive
                 if(now-lastPose>=250){
                     studioApi.Refresh(component);
                     lastPose=now;
-                    Trace("STUDIO_POSE_REFRESH slot="+Slot+" role="+role.Id+" frame="+frame+" pos="+position);
+                    if(!refreshReported){
+                        refreshReported=true;
+                        Trace("STUDIO_POSE_REFRESH slot="+Slot+" role="+role.Id+" frame="+frame+" pos="+position);
+                    }
                 }
                 previousTime=position;
                 return position;
@@ -1464,14 +1532,18 @@ namespace WuWaLive
             }
         }
 
-        // Manages physical two-character interaction, mirror sync, and eye contact between ANY two active
-        // characters on stage: Player (-1) or Companion slots (0..2).
+        // Manages physical multi-character interaction (2-actor pairs & 1..6-actor MMD ensembles),
+        // mirror sync, and synchronized facial expressions.
         private sealed class StudioPairController
         {
-            private int boundA = -99, boundB = -99;
-            private object compA, compB, animA, animB;
-            private Dictionary<string,object> mapA, mapB;
-            private CrossTargetEvalState evalA, evalB;
+            private const int MaxCast = 6;
+            private int boundCount;
+            private readonly int[] boundSlots = new int[] { -99, -99, -99, -99, -99, -99 };
+            private readonly object[] castComp = new object[MaxCast];
+            private readonly object[] castAnim = new object[MaxCast];
+            private readonly Dictionary<string,object>[] castMap = new Dictionary<string,object>[MaxCast];
+            private readonly CrossTargetEvalState[] castEval = new CrossTargetEvalState[MaxCast];
+            private readonly int[] expectedPlacements = new int[MaxCast];
             private bool paired, failedPair;
             private int performanceKind;
             private CrossPlayback cradle;
@@ -1493,26 +1565,41 @@ namespace WuWaLive
                 "M_Puff","M_Smile_L","M_Smile_R","M_OpenSmall","M_pout_Up","M_pout_Down","E_Close","E_Close_L","E_Close_R","E_Smile_L","E_Smile_R","B_Happy","B_Sad","B_Anger","P_Nose_Up","P_Nose_Down","P_M_jawLeft","P_M_jawRight","Pupil_Up","Pupil_Down","Pupil_L","Pupil_R","Pupil_Scale","M_Laugh","A","Aa","B_AH_L","B_AH_R","B_Anger_L","B_Anger_R","B_Cheerful","B_Cheerful_L","B_Cheerful_R","B_Down_Add","B_Down_Add_L","B_Down_Add_R","B_Flat","B_Flat_L","B_Flat_R","B_Happy_L","B_Happy_R","B_Inside_Add","B_Puzzled_L","B_Puzzled_R","B_Sad_L","B_Sad_R","B_Up_Add","B_Up_Add_L","B_Up_Add_R","C_Down_Face","C_M_Distant","C_Up_Face","C_ZL_Face","C_ZR_Face","E","E_Anger","E_Anger_L","E_Anger_R","E_Blephar","E_Blephar_L","E_Blephar_R","E_Focus","E_Insipid","E_Sad","E_Sad_L","E_Sad_R","E_Squint_L","E_Squint_R","E_Stare","E_Stare_L","E_Stare_R","I","L_B","L_B_U","L_F","L_F_U","L_K_01","L_P","L_UP","L_Up","L_Up_U","M_A","M_Anger","M_Close","M_Ennui_L","M_Ennui_R","M_Nutcracker","M_O","M_Scared","M_ScaredTooth","M_Scared_Down_L","M_Scared_Down_R","M_Scared_Up_L","M_Scared_Up_R","M_Squint_L","M_Squint_R","M_Trapezoid","M_meow_L","M_meow_R","O","P_M_Down_Add","P_M_Forward","P_M_LMove_Add","P_M_L_Add","P_M_MidPoint_Add","P_M_MidPoint_Down","P_M_MidPoint_Up","P_M_RMove_Add","P_M_R_Add","P_M_Scale_Add","P_M_Stretch_L","P_M_Stretch_R","P_M_UpDownView_Add","P_M_Up_Add","P_M_ZL_Add","P_M_ZR_Add","Pupil_Down_L","Pupil_Down_R","Pupil_In_L","Pupil_In_R","Pupil_Out_L","Pupil_Out_R","Pupil_Up_L","Pupil_Up_R","R_B","R_B_U","R_F","R_F_U","R_K_01","R_P","R_Up","R_Up_U","S_01","S_02","S_03","S_04","S_05","S_06","S_07","S_08","S_09","S_10","S_11","S_12","S_13","S_14","S_14_0","S_15","S_16","S_17","S_18","S_19","S_20","S_21","S_22","S_23","S_24","S_25","S_26","S_27","S_28","S_29","S_30","S_31","S_32","S_33","S_34","S_35","S_36","S_37","S_38","S_39","S_40","S_41","S_42","S_43","S_44","S_45","U","UTooth"};
             private static readonly byte[] wwExpressionGroups={
                 2,2,2,2,2,2,1,1,1,1,1,3,3,3,2,2,2,2,0,0,0,0,0,2,2,2,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,2,2,2,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,0,0,0,0,0,0,0,0,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2};
-            private readonly object[] activeV2Names=new object[2*wwExpressionKeys.Length];
-            private readonly float[] beforeV2=new float[2*wwExpressionKeys.Length];
-            private readonly object[] activeNames=new object[2*expressionKeys.Length];
-            private readonly float[] beforeExpression=new float[2*expressionKeys.Length];
-            private readonly string[] manualFace=new string[2];
-            private readonly bool[] manualGroup=new bool[8];
-            private readonly float[] lastBlinkClock=new float[]{-1f,-1f};
-            private readonly float[] autoBlinkStart=new float[]{-1f,-1f};
+            private readonly object[] activeV2Names=new object[MaxCast*wwExpressionKeys.Length];
+            private readonly float[] beforeV2=new float[MaxCast*wwExpressionKeys.Length];
+            private readonly object[] activeNames=new object[MaxCast*expressionKeys.Length];
+            private readonly float[] beforeExpression=new float[MaxCast*expressionKeys.Length];
+            private readonly string[] manualFace=new string[MaxCast];
+            private readonly bool[] manualGroup=new bool[MaxCast*4];
+            private readonly float[] lastBlinkClock=new float[]{-1f,-1f,-1f,-1f,-1f,-1f};
+            private readonly float[] autoBlinkStart=new float[]{-1f,-1f,-1f,-1f,-1f,-1f};
             private readonly bool[] mirrorBound = new bool[MaxStudios];
             private readonly bool[] mirrorFailed = new bool[MaxStudios];
             private readonly object[] mirrorComp = new object[MaxStudios];
             private readonly CrossTargetEvalState[] mirrorEval = new CrossTargetEvalState[MaxStudios];
 
-
+            private bool BoundContains(int slot)
+            {
+                for(int k=0;k<boundCount;++k)if(boundSlots[k]==slot)return true;
+                return false;
+            }
+            private bool BoundContainsMesh(object mesh)
+            {
+                for(int k=0;k<boundCount;++k)if(SameObject(mesh,castComp[k]))return true;
+                return false;
+            }
+            private bool MatchesBound(Layout master)
+            {
+                if(master==null||boundCount!=master.CastCount)return false;
+                for(int k=0;k<boundCount;++k)if(boundSlots[k]!=master.CastSlot(k))return false;
+                return true;
+            }
 
             internal CrossTargetEvalState Evaluation(object target)
             {
                 if(target==null)return null;
-                if(ReferenceEquals(target,compA))return evalA;
-                if(ReferenceEquals(target,compB))return evalB;
+                for(int k=0;k<boundCount;++k)
+                    if(ReferenceEquals(target,castComp[k])&&castEval[k]!=null)return castEval[k];
                 for(int i=0;i<MaxStudios;++i)
                     if(ReferenceEquals(target,mirrorComp[i])&&mirrorEval[i]!=null)return mirrorEval[i];
                 return null;
@@ -1520,19 +1607,19 @@ namespace WuWaLive
 
             internal bool InvolvedInHand(int slot, Layout master)
             {
-                return master!=null && master.Hand!=0 && (master.PairA==slot || master.PairB==slot);
+                return master!=null && master.CastContains(slot);
             }
 
             internal void OnActorSwitchingAction(int slot)
             {
-                if(paired && (boundA==slot || boundB==slot)) guestControl(41,0);
+                if(paired && BoundContains(slot)) guestControl(41,0);
                 if(slot>=0&&slot<MaxStudios) mirrorFailed[slot]=false;
             }
 
             internal void OnSlotClosed(int slot)
             {
                 ClearMirrorSlot(slot);
-                if(boundA==slot || boundB==slot) StopPair();
+                if(BoundContains(slot)) StopPair();
             }
 
             internal void ClearMirrorSlot(int slot)
@@ -1556,7 +1643,7 @@ namespace WuWaLive
             internal void OnPlayerMotion(Layout master, bool walking, bool interruptHand)
             {
                 if(master==null)return;
-                bool playerInvolved = master.PairA==-1 || master.PairB==-1 || boundA==-1 || boundB==-1;
+                bool playerInvolved = master.CastContains(-1) || BoundContains(-1);
                 if(!playerInvolved)return;
                 if((walking||interruptHand) && master.Hand!=0){
                     EndHands(master, walking?"HAND_DONE":"HAND_LOST");
@@ -1593,7 +1680,7 @@ namespace WuWaLive
             internal bool TryEarlyPrepareHands(int slot, long now, Layout master)
             {
                 if(master.Hand==0||master.Hand==3||handPlaced||failedPair)return false;
-                if(master.PairA!=slot && master.PairB!=slot)return false;
+                if(!master.CastContains(slot))return false;
                 PrepareHands(now, master, true);
                 return handPlaced;
             }
@@ -1601,7 +1688,7 @@ namespace WuWaLive
             internal bool IsWaitingEarlyPrepare(int slot, Layout master)
             {
                 if(master.Hand==0||master.Hand==3||handPlaced||failedPair)return false;
-                if(master.PairA!=slot && master.PairB!=slot)return false;
+                if(!master.CastContains(slot))return false;
                 return studioReasons[0]=="HAND_PREPARE";
             }
 
@@ -1624,7 +1711,7 @@ namespace WuWaLive
             private void HideSpectator()
             {
                 object actor=api.NativeActor(player.Actor),mesh=player.MeshComponent;
-                if(!ValidObject(actor)||!ValidObject(mesh)||SameObject(mesh,compA)||SameObject(mesh,compB))return;
+                if(!ValidObject(actor)||!ValidObject(mesh)||BoundContainsMesh(mesh))return;
                 if(stagePawn!=null)return;
                 pawnHidden=actor.GetType().GetProperty("bHidden");
                 meshVisible=mesh.GetType().GetProperty("bVisible");
@@ -1730,14 +1817,20 @@ namespace WuWaLive
                 try { ReleaseCradle(); }
                 finally {
                     if(paired)guestControl(40,0);
-                    try { if(evalA!=null)evalA.Restore(); }
-                    finally { if(evalB!=null)evalB.Restore(); }
+                    for(int k=0;k<MaxCast;++k){
+                        var ev=castEval[k];
+                        castEval[k]=null;
+                        if(ev!=null){try { ev.Restore(); } catch {}}
+                    }
                 }
                 ClearEyes();
-                evalA=evalB=null;
-                compA=compB=animA=animB=null;
-                mapA=mapB=null;
-                boundA=boundB=-99;
+                for(int k=0;k<MaxCast;++k){
+                    castComp[k]=castAnim[k]=null;
+                    castMap[k]=null;
+                    boundSlots[k]=-99;
+                    expectedPlacements[k]=0;
+                }
+                boundCount=0;
                 if(studioReasons[0]=="PAIR_UNAVAILABLE")studioReasons[0]="";
                 paired=failedPair=false;
                 handPlaced=false;
@@ -1756,11 +1849,11 @@ namespace WuWaLive
             internal void Tick(long now, Layout master)
             {
                 int aId=master.PairA, bId=master.PairB;
-                if((paired||failedPair) && (boundA!=aId || boundB!=bId)) StopPair();
+                if((paired||failedPair) && !MatchesBound(master)) StopPair();
 
                 if(master.Hand!=0){
                     if(aId<FirstActor)ClearMirrors();
-                    if(aId==bId&&!master.SoloDance){ if(paired||failedPair)StopPair(); return; }
+                    if(aId==bId&&!master.SoloDance&&master.EnsembleSlots==null){ if(paired||failedPair)StopPair(); return; }
                     if(master.Hand==3&&!handPlaced){EndHands(master,"HAND_DONE");return;}
                     if(!handPlaced&&!failedPair)PrepareHands(now,master,false);
                     else if(handPlaced)UpdateHands(now,master);
@@ -1834,35 +1927,51 @@ namespace WuWaLive
                 }
             }
 
-            private bool BindPair(int aId, int bId, bool allowUnshown)
+            private bool BindPair(Layout master, bool allowUnshown)
             {
-                object mcA, maA, anA, mcB, maB, anB;
-                Dictionary<string,object> mpA, mpB;
-                CrossPlayback crA, crB;
-                if(!Resolve(aId,allowUnshown,out mcA,out maA,out anA,out mpA,out crA) ||
-                   !Resolve(bId,allowUnshown,out mcB,out maB,out anB,out mpB,out crB)) return false;
+                int count=master.CastCount;
+                if(count<1||count>MaxCast)return false;
+                var mc=new object[count];
+                var ma=new object[count];
+                var an=new object[count];
+                var mp=new Dictionary<string,object>[count];
+                var cr=new CrossPlayback[count];
+                for(int k=0;k<count;++k){
+                    if(!Resolve(master.CastSlot(k),allowUnshown,out mc[k],out ma[k],out an[k],out mp[k],out cr[k]))return false;
+                }
 
                 if(!paired){
                     int hook=crossControl(19,0);
                     if(hook==0)return false;
                     string error;
-                    var rigA=crossApi.ReadRig(mcA,out error);
-                    var rigB=aId==bId?rigA:crossApi.ReadRig(mcB,out error);
-                    if(hook!=1||PublishCross(rigA,maA,mcA,rigB,mcB,maB,pairBegin)!=1){
+                    var rig0=crossApi.ReadRig(mc[0],out error);
+                    var rig1=count==1?rig0:crossApi.ReadRig(mc[1],out error);
+                    object mc1=count==1?mc[0]:mc[1];
+                    object ma1=count==1?ma[0]:ma[1];
+                    if(hook!=1||PublishCross(rig0,ma[0],mc[0],rig1,mc1,ma1,pairBegin)!=1){
                         failedPair=true;studioReasons[0]="PAIR_UNAVAILABLE";
-                        Trace("STUDIO_PAIR_UNAVAILABLE a="+aId+" b="+bId+" hook="+hook+" "+error);return false;
+                        Trace("STUDIO_PAIR_UNAVAILABLE a="+master.PairA+" b="+master.PairB+" hook="+hook+" "+error);return false;
                     }
-                    boundA=aId; boundB=bId;
-                    compA=mcA; compB=mcB;
-                    animA=anA; animB=anB;
-                    mapA=mpA; mapB=mpB;
+                    for(int k=2;k<count;++k){
+                        var rigK=crossApi.ReadRig(mc[k],out error);
+                        if(rigK==null||PublishMirror(100+k,rigK,ma[k],mc[k])!=1){
+                            guestControl(40,0);
+                            failedPair=true;studioReasons[0]="PAIR_UNAVAILABLE";
+                            Trace("STUDIO_ENSEMBLE_UNAVAILABLE idx="+k+" slot="+master.CastSlot(k)+" "+error);return false;
+                        }
+                    }
+                    boundCount=count;
+                    for(int k=0;k<count;++k){
+                        boundSlots[k]=master.CastSlot(k);
+                        castComp[k]=mc[k];
+                        castAnim[k]=an[k];
+                        castMap[k]=mp[k];
+                        castEval[k]=cr[k]!=null&&cr[k].TargetEval!=null?cr[k].TargetEval.Share():crossApi.AcquireTargetEval(mc[k]);
+                    }
                     paired=true;
-                    evalA=crA!=null&&crA.TargetEval!=null?crA.TargetEval.Share():crossApi.AcquireTargetEval(mcA);
-                    if(aId!=bId)evalB=crB!=null&&crB.TargetEval!=null?crB.TargetEval.Share():crossApi.AcquireTargetEval(mcB);
-                    Trace("STUDIO_PAIR_READY a="+aId+" b="+bId);
+                    Trace("STUDIO_PAIR_READY count="+count+" a="+master.PairA+" b="+master.PairB);
                 }
-                if(evalA!=null)evalA.Maintain();
-                if(evalB!=null)evalB.Maintain();
+                for(int k=0;k<boundCount;++k)if(castEval[k]!=null)castEval[k].Maintain();
                 return true;
             }
 
@@ -1940,69 +2049,99 @@ namespace WuWaLive
             {
                 if(handSince==0){handSince=now;studioReasons[0]="HAND_PREPARE";}
                 if(softApi==null||now-handSince>2400){EndHands(master,"HAND_LOST");return;}
-                if(!BindPair(master.PairA,master.PairB,allowUnshown))return;
-                object mcA, maA, anA, mcB, maB, anB;
-                Dictionary<string,object> mpA, mpB;
-                CrossPlayback crA, crB;
-                if(!Resolve(master.PairA,allowUnshown,out mcA,out maA,out anA,out mpA,out crA) ||
-                   !Resolve(master.PairB,allowUnshown,out mcB,out maB,out anB,out mpB,out crB))return;
-                if(master.Kind==2 && !PrepareCradle(now,master,maA))return;
+                if(!BindPair(master,allowUnshown))return;
+                int count=master.CastCount;
+                var mc=new object[count];
+                var ma=new object[count];
+                object an;Dictionary<string,object> mp;CrossPlayback cr;
+                for(int k=0;k<count;++k){
+                    if(!Resolve(master.CastSlot(k),allowUnshown,out mc[k],out ma[k],out an,out mp,out cr))return;
+                }
+                if(master.Kind==2 && !PrepareCradle(now,master,ma[0]))return;
                 int moved=master.PairB>=0?master.PairB:master.PairA;
                 int expected=studios[moved].CurrentLayout.Placement+1;
+                for(int k=1;k<count;++k){
+                    int sk=master.CastSlot(k);
+                    expectedPlacements[k]=sk>=0&&sk<MaxStudios&&studios[sk]!=null?studios[sk].CurrentLayout.Placement+1:0;
+                }
                 guestControl(41,0);
                 ClearEyes();
-                var a=softApi.ReadHandWorld(mcA);
-                var b=master.SoloDance?a:softApi.ReadHandWorld(mcB);
+                var a=softApi.ReadHandWorld(mc[0]);
+                var b=count==1?a:softApi.ReadHandWorld(mc[1]);
+                if(ensembleWorld!=null){
+                    for(int k=2;k<count;++k){
+                        var wk=softApi.ReadHandWorld(mc[k]);
+                        ensembleWorld(k,ref wk);
+                    }
+                }
                 int side=handFrame(ref a,ref b,-1,-1,master.Session,master.Kind,IntPtr.Zero);
                 if(side<=0){EndHands(master,"HAND_RANGE");return;}
                 movedSlot=moved;
                 expectedPlacement=expected;
                 handPlaced=true;
-                if(master.Kind==11&&master.PairA>=FirstActor&&master.PairB>=FirstActor&&
-                   (studios[master.PairA].NativeGraph||(!master.SoloDance&&studios[master.PairB].NativeGraph))){
-                    var first=studios[master.PairA].NativeGraph?studios[master.PairA]:null;
-                    var second=master.SoloDance||!studios[master.PairB].NativeGraph?null:studios[master.PairB];
-                    if(first==null){first=second;second=null;}
-                    publishedCast=delegate(int roleIndex){
-                        if(!paired||!handPlaced)return null;
-                        var who=roleIndex==0?first:roleIndex==1?second:null;
-                        return who==null?null:who.AcquireStudioGraph();
-                    };
-                    AppDomain.CurrentDomain.SetData(StudioCastKey,publishedCast);
+                if(master.Kind==11&&count>=1&&count<=MaxCast){
+                    var nativeActors=new List<StudioActor>();
+                    for(int k=0;k<count;++k){
+                        int sk=master.CastSlot(k);
+                        if(sk>=FirstActor&&sk<MaxStudios&&studios[sk]!=null&&studios[sk].NativeGraph)
+                            nativeActors.Add(studios[sk]);
+                    }
+                    if(nativeActors.Count>0){
+                        publishedCast=delegate(int roleIndex){
+                            if(!paired||!handPlaced||roleIndex<0||roleIndex>=nativeActors.Count)return null;
+                            return nativeActors[roleIndex].AcquireStudioGraph();
+                        };
+                        AppDomain.CurrentDomain.SetData(StudioCastKey,publishedCast);
+                    }
                 }
                 Trace("STUDIO_"+master.ActionName+(master.Kind==0?"_PLACE side=":"_PLACE forward=")+side*(master.Kind==3?-.01f:.01f)+
-                    " pair="+master.PairA+"->"+master.PairB);
+                    " count="+count+" pair="+master.PairA+"->"+master.PairB);
             }
 
             private void UpdateHands(long now, Layout master)
             {
+                int count=master.CastCount;
                 if(handTick==0){
                     var moved=studios[movedSlot];
                     if(moved==null || now-handSince>2400){EndHands(master,"HAND_LOST");return;}
                     if(!moved.PlacementSettled(expectedPlacement))return;
+                    for(int k=2;k<count;++k){
+                        int sk=master.CastSlot(k);
+                        var mk=sk>=0&&sk<MaxStudios?studios[sk]:null;
+                        if(mk==null){EndHands(master,"HAND_LOST");return;}
+                        if(expectedPlacements[k]>0&&!mk.PlacementSettled(expectedPlacements[k]))return;
+                    }
                 }
-                object mcA, maA, anA, mcB, maB, anB;
-                Dictionary<string,object> mpA, mpB;
-                CrossPlayback crA, crB;
-                if(!Resolve(master.PairA,false,out mcA,out maA,out anA,out mpA,out crA) ||
-                   !Resolve(master.PairB,false,out mcB,out maB,out anB,out mpB,out crB)){
-                    if(handTick!=0)EndHands(master,"HAND_LOST");
-                    return;
+                var mc=new object[count];
+                object ma,an;Dictionary<string,object> mp;CrossPlayback cr;
+                for(int k=0;k<count;++k){
+                    if(!Resolve(master.CastSlot(k),false,out mc[k],out ma,out an,out mp,out cr)){
+                        if(handTick!=0)EndHands(master,"HAND_LOST");
+                        return;
+                    }
                 }
-                if(!BindPair(master.PairA,master.PairB,false) ||
-                   !SameObject(compA,mcA) || !SameObject(compB,mcB)){
+                if(!BindPair(master,false)){
                     EndHands(master,"HAND_LOST");return;
                 }
-                bool playerInvolved = master.PairA==-1 || master.PairB==-1;
+                for(int k=0;k<count;++k){
+                    if(!SameObject(castComp[k],mc[k])){EndHands(master,"HAND_LOST");return;}
+                }
+                bool playerInvolved = master.CastContains(-1);
                 if(playerInvolved && handTick!=0 && (pending!=null||activeMontage!=null||cross!=null)){
                     EndHands(master,"HAND_LOST");return;
                 }
-                var a=softApi.ReadHandWorld(mcA);
-                var b=master.SoloDance?a:softApi.ReadHandWorld(mcB);
+                var worlds=new HandWorld[count];
+                for(int k=0;k<count;++k)worlds[k]=softApi.ReadHandWorld(mc[k]);
                 // Subtract in double precision before passing relative positions to the render camera.
-                var origin=master.PairA==-1?a:master.PairB==-1?b:softApi.ReadHandWorld(player.MeshComponent);
-                a.X-=origin.X;a.Y-=origin.Y;a.Z-=origin.Z;
-                b.X-=origin.X;b.Y-=origin.Y;b.Z-=origin.Z;
+                var origin=master.PairA==-1?worlds[0]:(master.PairB==-1&&count>=2)?worlds[1]:softApi.ReadHandWorld(player.MeshComponent);
+                for(int k=0;k<count;++k){
+                    worlds[k].X-=origin.X;worlds[k].Y-=origin.Y;worlds[k].Z-=origin.Z;
+                }
+                var a=worlds[0];
+                var b=count==1?worlds[0]:worlds[1];
+                if(ensembleWorld!=null){
+                    for(int k=2;k<count;++k)ensembleWorld(k,ref worlds[k]);
+                }
                 int stamp=guestControl(44,0);
                 int elapsed=unchecked(stamp-motionMicros)&0x7fffffff;
                 float dt=handTick==0?0:Math.Min(80000,elapsed)*.000001f;
@@ -2040,14 +2179,14 @@ namespace WuWaLive
                 }
                 if(master.Kind==11&&now>=clothReport){
                     clothReport=now+3000;
-                    ClothStatus(compA,0);if(!master.SoloDance)ClothStatus(compB,1);
+                    for(int k=0;k<boundCount;++k)ClothStatus(castComp[k],k);
                 }
                 motionMicros=stamp;
                 handTick=now;
                 string phase=master.Phase(handTime,releaseTime);
                 if(!studioReasons[0].EndsWith(phase,StringComparison.Ordinal)){
                     studioReasons[0]=master.ActionName+phase;
-                    Trace("STUDIO_"+studioReasons[0]+" pair="+master.PairA+"->"+master.PairB+" t="+handTime);
+                    Trace("STUDIO_"+studioReasons[0]+" count="+count+" pair="+master.PairA+"->"+master.PairB+" t="+handTime);
                 }
             }
 
@@ -2059,8 +2198,9 @@ namespace WuWaLive
 
             private void WriteExpression(int side,object name,float value)
             {
-                object instance=side==0?animA:animB;
-                object target=side==0?compA:compB;
+                if(side<0||side>=MaxCast)return;
+                object instance=castAnim[side];
+                object target=castComp[side];
                 if(ValidObject(instance))api.SetAnimMorph(instance,name,value);
                 if(ValidObject(target))api.SetMeshMorph(target,name,value,true);
             }
@@ -2077,15 +2217,18 @@ namespace WuWaLive
                     WriteExpression(index/wwExpressionKeys.Length,activeV2Names[index],beforeV2[index]);
                     activeV2Names[index]=null;
                 }
-                manualFace[0]=manualFace[1]=null;
-                lastBlinkClock[0]=lastBlinkClock[1]=-1f;
-                autoBlinkStart[0]=autoBlinkStart[1]=-1f;
+                for(int s=0;s<MaxCast;++s){
+                    manualFace[s]=null;
+                    lastBlinkClock[s]=-1f;
+                    autoBlinkStart[s]=-1f;
+                }
             }
 
             private void Expression(int side)
             {
-                var map=side==0?mapA:mapB;
-                int slot=side==0?boundA:boundB;
+                if(side<0||side>=boundCount)return;
+                var map=castMap[side];
+                int slot=boundSlots[side];
                 if(map==null||slot<FirstActor||studios[slot]==null)return;
                 string manual=studios[slot].CurrentLayout.Face;
                 int start=side*4;
@@ -2101,6 +2244,7 @@ namespace WuWaLive
                     DanceExpression(side,map,manual,start);
                     return;
                 }
+                if(side>=2)return;
                 // Native gaze is the residual after turning the head, in signed thousandths.
                 int gaze=guestControl(43,side);
                 float x=(short)(gaze&65535)*.001f,y=(short)(gaze>>16)*.001f;
@@ -2173,7 +2317,7 @@ namespace WuWaLive
                     if(activeNames[index]==null){
                         if(v*fade<=0)continue;
                         activeNames[index]=name;
-                        beforeExpression[index]=(float)crossFaceApi.Read.Invoke(side==0?compA:compB,new[]{name});
+                        beforeExpression[index]=(float)crossFaceApi.Read.Invoke(castComp[side],new[]{name});
                     }
                     float baseValue=beforeExpression[index];
                     WriteExpression(side,name,baseValue+(Math.Max(baseValue,v)-baseValue)*fade);
@@ -2204,7 +2348,7 @@ namespace WuWaLive
                     if(autoBlinkStart[side]>=0f&&t-autoBlinkStart[side]>0.22f)autoBlinkStart[side]=-1f;
                     return 0f;
                 }
-                float interval=side==0?4.3f:4.8f;
+                float interval=4.3f+(side%3)*0.45f+(side/3)*0.25f;
                 if(autoBlinkStart[side]<0f&&t-lastBlinkClock[side]>=interval)
                     autoBlinkStart[side]=t;
                 if(autoBlinkStart[side]>=0f){
@@ -2267,7 +2411,7 @@ namespace WuWaLive
                         if(activeV2Names[index]==null){
                             if(v<=0.001f)continue;
                             activeV2Names[index]=name;
-                            beforeV2[index]=(float)crossFaceApi.Read.Invoke(side==0?compA:compB,new[]{name});
+                            beforeV2[index]=(float)crossFaceApi.Read.Invoke(castComp[side],new[]{name});
                         }
                         WriteExpression(side,name,v);
                     }
@@ -2322,7 +2466,7 @@ namespace WuWaLive
                     if(activeNames[index]==null){
                         if(v<=0)continue;
                         activeNames[index]=name;
-                        beforeExpression[index]=(float)crossFaceApi.Read.Invoke(side==0?compA:compB,new[]{name});
+                        beforeExpression[index]=(float)crossFaceApi.Read.Invoke(castComp[side],new[]{name});
                     }
                     WriteExpression(side,name,v);
                 }
@@ -2330,9 +2474,10 @@ namespace WuWaLive
 
             internal void Eyes()
             {
-                if(!paired||!handPlaced||handTick==0||crossFaceApi==null||!ValidObject(compA)||!ValidObject(compB))return;
-                Expression(0);
-                if(boundB!=boundA)Expression(1);
+                if(!paired||!handPlaced||handTick==0||crossFaceApi==null||boundCount<=0)return;
+                for(int s=0;s<boundCount;++s){
+                    if(ValidObject(castComp[s]))Expression(s);
+                }
             }
         }
 
@@ -2366,7 +2511,11 @@ namespace WuWaLive
             internal object PrepareStudio(object mesh, object graph)
             {
                 EnableGuest(mesh);
-                if(graph==null)return null;
+                if(graph==null){
+                    // A donor supplies the body pose. Keep an evaluated instance on the target for morphs.
+                    studioApi.SetMode.Invoke(mesh,new[]{studioApi.SingleNode});
+                    return getInstance.Invoke(mesh,null);
+                }
                 studioApi.SetMode.Invoke(mesh, new[] { studioApi.Blueprint });
                 studioApi.SetClass.Invoke(mesh, new[] { studioApi.StackClass.GetValue(graph, null) });
                 object instance = getInstance.Invoke(mesh, null);
@@ -2406,10 +2555,132 @@ namespace WuWaLive
             internal readonly Type ClassType;
             internal readonly MethodInfo LoadClass, SetMode, SetClass, ResetCloth, LinkedPhysics, RenderSubclass, RenderClass, AddComponent;
             internal readonly PropertyInfo StackClass;
-            internal readonly object Blueprint, IgnoreRoot;
+            internal readonly object Blueprint, SingleNode, IgnoreRoot;
             private readonly MethodInfo location, rotation, right, move, renderInit, renderMesh, checkRender, numMaterials;
             private readonly MethodInfo getRole, getModel, setStencil;
             private readonly PropertyInfo roleConfig, meshId, stencil;
+            private readonly PropertyInfo roster, skins, modelMesh;
+            private readonly MethodInfo officialRoles, roleId, roleSkins, skinLocked, skinRole, skinMesh, assetPath;
+            private long nextRosterRead;
+            private string publishedRoster = "";
+
+            private void PublishRoster(string data)
+            {
+                if(studioSlotPoll==null || data==publishedRoster)return;
+                // The native picker consumes this complete snapshot synchronously, outside the 8 KiB layout buffers.
+                IntPtr text=Marshal.StringToHGlobalAnsi(data);
+                try { studioSlotPoll(-1,0,0,0,0,0,0,0,IntPtr.Zero,IntPtr.Zero,text); }
+                finally { Marshal.FreeHGlobal(text); }
+                publishedRoster=data;
+            }
+            internal void ClearRoster()
+            {
+                nextRosterRead=0;
+                PublishRoster("");
+            }
+            private static int CanonicalRoleId(int id)
+            {
+                if(id==1406||id==1501||id==1605)return 1309;
+                if(id==1408||id==1502||id==1604)return 1310;
+                return id;
+            }
+            private static string CanonicalMeshLeaf(string path)
+            {
+                if(string.IsNullOrEmpty(path))return "";
+                int dot=path.LastIndexOf('.');
+                int slash=path.LastIndexOf('/');
+                int start=dot>slash?dot+1:slash+1;
+                string leaf=(start>0&&start<path.Length?path.Substring(start):path).ToLowerInvariant();
+                if(leaf.EndsWith("_body",StringComparison.Ordinal))leaf=leaf.Substring(0,leaf.Length-5);
+                else if(leaf.EndsWith("_1",StringComparison.Ordinal))leaf=leaf.Substring(0,leaf.Length-2);
+                return leaf;
+            }
+            private static bool SameOwnedKey(string a,string b)
+            {
+                int ta=a.IndexOf('\t'),tb=b.IndexOf('\t');
+                if(ta<=0||tb<=0)return false;
+                int ra,rb;
+                if(!int.TryParse(a.Substring(0,ta),NumberStyles.Integer,CultureInfo.InvariantCulture,out ra))return false;
+                if(!int.TryParse(b.Substring(0,tb),NumberStyles.Integer,CultureInfo.InvariantCulture,out rb))return false;
+                if(CanonicalRoleId(ra)!=CanonicalRoleId(rb))return false;
+                string la=CanonicalMeshLeaf(a.Substring(ta+1));
+                string lb=CanonicalMeshLeaf(b.Substring(tb+1));
+                return la.Length>0&&string.Equals(la,lb,StringComparison.Ordinal);
+            }
+            private static void AddKey(List<string> keys,int cid,string path)
+            {
+                if(string.IsNullOrEmpty(path))return;
+                string entry=cid.ToString(CultureInfo.InvariantCulture)+"\t"+path;
+                for(int i=0;i<keys.Count;++i)if(SameOwnedKey(keys[i],entry))return;
+                keys.Add(entry);
+            }
+            private static void AddAlternateForms(List<string> keys,int cid,string path)
+            {
+                string leaf=CanonicalMeshLeaf(path);
+                if(cid==1409&&leaf=="r2t1katixiyamd10011")
+                    AddKey(keys,1409,"/Game/Aki/Character/Role/FemaleZ/Fuludelisi/R2T1FuludelisiMd10011/Model/R2T1FuludelisiMd10011.R2T1FuludelisiMd10011");
+                else if(cid==1210&&leaf=="r2t1aimisimd10011")
+                    AddKey(keys,1210,"/Game/Aki/Character/Role/FemaleZ2/AimisiGD/R2T1AimisiGDMd10011/Model/R2T1AimisiGDMd10011.R2T1AimisiGDMd10011");
+                else if(cid==1311&&leaf=="r2t1xinmd10011")
+                    AddKey(keys,1311,"/Game/Aki/Character/Role/FemaleXL/XinyuehuShen/R2T1ShenXinMd10011/Model/R2T1ShenXinMd10011.R2T1ShenXinMd10011");
+                else if(cid==1402&&leaf=="r2t1yangyangmd10011")
+                    AddKey(keys,1402,"/Game/Aki/Character/Role/FemaleM/Yangyang/R2T1YangyangwumaoMd10011/Model/R2T1YangyangwumaoMd10011.R2T1YangyangwumaoMd10011");
+            }
+            internal void RefreshRoster(long now)
+            {
+                if(now<nextRosterRead)return;
+                var keys=ReadRoster(0);
+                string joined=string.Join("\n",keys.ToArray());
+                if(joined!=publishedRoster&&joined.Length>0)
+                    Trace("ROSTER_SYNC entries="+keys.Count);
+                PublishRoster(joined);
+                nextRosterRead=now+2000;
+            }
+            internal void RequireOwned(Layout selected)
+            {
+                int cid=CanonicalRoleId(selected.Id);
+                string key=cid.ToString(CultureInfo.InvariantCulture)+"\t"+selected.Mesh;
+                foreach(string owned in ReadRoster(cid))
+                    if(SameOwnedKey(key,owned))return;
+                throw new InvalidOperationException("STUDIO_NOT_OWNED");
+            }
+            private List<string> ReadRoster(int only)
+            {
+                var keys=new List<string>();
+                object model=roster.GetValue(null,null);
+                object outfits=skins.GetValue(null,null);
+                object config=roleConfig.GetValue(null,null);
+                if(model==null||config==null)return keys;
+                int onlyCanonical=only!=0?CanonicalRoleId(only):0;
+                foreach(object role in (Array)officialRoles.Invoke(model,null)){
+                    int id=(int)roleId.Invoke(role,null);
+                    int cid=CanonicalRoleId(id);
+                    if(onlyCanonical!=0&&cid!=onlyCanonical)continue;
+                    object info=getRole.Invoke(config,new object[]{id});
+                    if(info==null)continue;
+                    string basePath=AddMesh(keys,cid,(int)meshId.GetValue(info,null));
+                    if(!string.IsNullOrEmpty(basePath))AddAlternateForms(keys,cid,basePath);
+                    if(outfits==null)continue;
+                    var skinList=roleSkins.Invoke(outfits,new object[]{id}) as System.Collections.IEnumerable;
+                    if(skinList==null)continue;
+                    foreach(object skin in skinList){
+                        if((bool)skinLocked.Invoke(skin,null)||CanonicalRoleId((int)skinRole.Invoke(skin,null))!=cid)continue;
+                        AddMesh(keys,cid,(int)skinMesh.Invoke(skin,null));
+                    }
+                }
+                return keys;
+            }
+            private string AddMesh(List<string> keys,int cid,int modelId)
+            {
+                if(modelId<=0)return null;
+                object data=getModel.Invoke(null,new object[]{modelId});
+                if(data==null)return null;
+                object mesh=modelMesh.GetValue(data,null);
+                if(mesh==null)return null;
+                string path=(string)assetPath.Invoke(mesh,null);
+                if(!string.IsNullOrEmpty(path))AddKey(keys,cid,path);
+                return path;
+            }
             private readonly object renderType;
             private readonly ConstructorInfo vector, transform;
             private readonly Type hit;
@@ -2459,6 +2730,7 @@ namespace WuWaLive
                 }
                 StackClass = BoneProperty(ClassType, "ClassStackOnlyPtr", stack, false);
                 Blueprint = Enum.Parse(mode, "AnimationBlueprint");
+                SingleNode = Enum.Parse(mode, "AnimationSingleNode");
                 IgnoreRoot = Enum.Parse(BoneType(engine, "ERootMotionMode"), "IgnoreRootMotion");
                 SetMode = BoneMethod(mesh, "SetAnimationMode", typeof(void), mode);
                 SetClass = BoneMethod(mesh, "SetAnimClass", typeof(void), stack);
@@ -2495,6 +2767,20 @@ namespace WuWaLive
                 if (roleConfig == null || getRole == null || getModel == null || !getModel.IsStatic)
                     throw new MissingMethodException("Studio model config");
                 meshId = BoneProperty(Nullable.GetUnderlyingType(getRole.ReturnType) ?? getRole.ReturnType, "MeshId", typeof(int), false);
+                Type roleModel=game.GetType("RoleModel",true);
+                Type instance=game.GetType("RoleInstance",true);
+                Type skinModel=game.GetType("RoleSkinModel",true);
+                Type skin=game.GetType("RoleSkinData",true);
+                roster=CrossWeaponModels.Singleton(roleModel);
+                skins=CrossWeaponModels.Singleton(skinModel);
+                officialRoles=BoneMethod(roleModel,"GetOfficialRoleList",instance.MakeArrayType());
+                roleId=BoneMethod(instance,"GetRoleId",typeof(int));
+                roleSkins=BoneMethod(skinModel,"GetRoleSkinDataList",typeof(List<>).MakeGenericType(skin),typeof(int));
+                skinLocked=BoneMethod(skin,"IsLocked",typeof(bool));
+                skinRole=BoneMethod(skin,"GetRoleId",typeof(int));
+                skinMesh=BoneMethod(skin,"GetRoleMeshId",typeof(int));
+                modelMesh=CrossWeaponModels.Property(getModel.ReturnType,"\u7f51\u683c\u4f53");
+                assetPath=BoneMethod(modelMesh.PropertyType,"ToAssetPathName",typeof(string));
                 stencil = BoneProperty(getModel.ReturnType, "ToonCustomStencilValue", typeof(int), false);
                 setStencil = BoneMethod(mesh, "SetToonCustomStencilValue", typeof(void), typeof(int));
             }
@@ -2633,12 +2919,17 @@ namespace WuWaLive
                 if (!(bool)checkRender.Invoke(render, null)) throw new InvalidOperationException("STUDIO_RENDER_INIT");
                 renderMesh.Invoke(render, new object[] { "CharacterMesh0", mesh });
                 object info = getRole.Invoke(roleConfig.GetValue(null, null), new object[] { role });
-                if (info == null) throw new InvalidOperationException("STUDIO_ROLE_CONFIG");
-                object config = getModel.Invoke(null, new[] { meshId.GetValue(info, null) });
-                if (config == null) throw new InvalidOperationException("STUDIO_MODEL_CONFIG");
-                object value = stencil.GetValue(config, null);
+                object value = 0;
+                string fallback = "";
+                if (info == null) fallback = " fallback=no_role_config";
+                else
+                {
+                    object config = getModel.Invoke(null, new[] { meshId.GetValue(info, null) });
+                    if (config == null) fallback = " fallback=no_model_config";
+                    else value = stencil.GetValue(config, null);
+                }
                 setStencil.Invoke(mesh, new[] { value });
-                Trace("STUDIO_RENDER materials=" + slots + " stencil=" + value);
+                Trace("STUDIO_RENDER materials=" + slots + " stencil=" + value + fallback);
                 return render;
             }
         }

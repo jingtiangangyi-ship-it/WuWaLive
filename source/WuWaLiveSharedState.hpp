@@ -113,6 +113,7 @@ public:
     }
     std::atomic<bool> host_fused{false};
     std::atomic<bool> panel_visible{false};
+    std::atomic<bool> live_canvas_visible{false};
     std::atomic<bool> photo_panel_open{false};
     std::atomic<bool> standalone_cursor_wanted{false};
     std::atomic<bool> start_appreciation_requested{false};

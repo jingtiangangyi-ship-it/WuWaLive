@@ -183,19 +183,22 @@ namespace WuWaLive
 
             internal void Update(object next,bool editing)
             {
-                if (!ValidObject(next)) next = null;
-                if (owner != null && (next == null || api.NativePointer(next) != pointer))
+                IntPtr nextPointer = ValidPointer(next);
+                if (owner != null && (nextPointer != pointer || !ReferenceEquals(owner, next)))
                 {
-                    if (ValidObject(owner) && api.NativePointer(owner) == pointer && crossIdleApi.Role.IsInstanceOfType(owner))
-                        crossIdleApi.Automatic.SetValue(owner, original, null);
+                    object previous = owner;
+                    IntPtr previousPointer = pointer;
                     owner = null;
+                    pointer = IntPtr.Zero;
+                    if (ValidPointer(previous) == previousPointer && crossIdleApi.Role.IsInstanceOfType(previous))
+                        crossIdleApi.Automatic.SetValue(previous, original, null);
                 }
-                if (next == null) return;
+                if (nextPointer == IntPtr.Zero) return;
                 bool allowed = crossIdleApi.Role.IsInstanceOfType(next) && (bool)crossIdleApi.Automatic.GetValue(next, null);
                 if (owner == null)
                 {
                     owner = next;
-                    pointer = api.NativePointer(next);
+                    pointer = nextPointer;
                     original = allowed;
                 }
                 if (allowed) crossIdleApi.Automatic.SetValue(next, false, null);
@@ -1313,14 +1316,14 @@ namespace WuWaLive
                 return type;
             }
 
-            private static PropertyInfo Singleton(Type type)
+            internal static PropertyInfo Singleton(Type type)
             {
                 PropertyInfo property = type.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
                 if (property == null) throw new MissingMemberException(type.FullName, "Instance");
                 return property;
             }
 
-            private static PropertyInfo Property(Type type, string name)
+            internal static PropertyInfo Property(Type type, string name)
             {
                 PropertyInfo property = type.GetProperty(name);
                 if (property == null) throw new MissingMemberException(type.FullName, name);
@@ -3547,6 +3550,198 @@ namespace WuWaLive
                 allSpawnedHandles.Clear();
                 if (stopped > 0) Trace("CROSS_FX_STOPPED count=" + stopped);
             }
+        }
+
+        private sealed class ExprFxEntry
+        {
+            internal int Handle;
+            internal string Path;
+            internal object MeshComp;
+            internal bool Attached;
+            internal int AttachAttempts;
+        }
+
+        private static readonly Dictionary<int, ExprFxEntry> exprFxSlots = new Dictionary<int, ExprFxEntry>();
+
+        private static void StopExprFx(int slot, string reason)
+        {
+            ExprFxEntry entry;
+            if (!exprFxSlots.TryGetValue(slot, out entry)) return;
+            exprFxSlots.Remove(slot);
+            if (entry == null || entry.Handle == 0 || crossFxApi == null) return;
+            try
+            {
+                object sys = crossFxApi.EffectSystemInstance.GetValue(null, null);
+                if (sys != null)
+                {
+                    crossFxApi.StopEffectById.Invoke(sys, new object[] { entry.Handle, reason, true, true });
+                    Trace("EXPR_FX_STOP slot=" + slot + " handle=" + entry.Handle + " reason=" + reason);
+                }
+            }
+            catch (Exception error)
+            {
+                Trace(Describe("EXPR_FX_STOP_FAILED", error) + " slot=" + slot + " handle=" + entry.Handle);
+            }
+        }
+
+        private static void HandleExprFx(string command)
+        {
+            try
+            {
+            if (string.IsNullOrEmpty(command) || !command.StartsWith("FX|", StringComparison.Ordinal)) return;
+            string[] parts = command.Split('|');
+            if (parts.Length < 3) return;
+            int slot;
+            if (!int.TryParse(parts[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out slot)) return;
+            if (slot < -1 || slot >= MaxStudios - FirstActor) return;
+            string target = parts[2].Trim();
+            Trace("EXPR_FX_CLICK slot=" + slot + " target=" + target);
+            if (target == "STOP")
+            {
+                StopExprFx(slot, "WuWaLiveExprFx:stop");
+                return;
+            }
+            if (!target.StartsWith("/Game/Aki/Effect/", StringComparison.Ordinal))
+            {
+                Trace("EXPR_FX_REJECTED slot=" + slot + " path=" + target);
+                return;
+            }
+            CrossFxBindings b = crossFxApi;
+            if (b == null || b.SpawnEffect == null || b.SkeletalContextCtor == null || b.CompToWorld == null)
+            {
+                Trace("EXPR_FX_UNAVAILABLE slot=" + slot);
+                return;
+            }
+            object meshComp = null;
+            object worldContext = null;
+            if (slot == -1)
+            {
+                meshComp = player.MeshComponent;
+                worldContext = ValidObject(player.Actor) ? api.NativeActor(player.Actor) : null;
+            }
+            else
+            {
+                StudioActor actor = studios[FirstActor + slot];
+                if (actor != null)
+                {
+                    Player p = actor.TargetPresentation;
+                    meshComp = p.MeshComponent;
+                    worldContext = actor.Owner;
+                }
+            }
+            if (!ValidObject(meshComp) || !ValidObject(worldContext))
+            {
+                Trace("EXPR_FX_NO_TARGET slot=" + slot + " path=" + target);
+                return;
+            }
+            StopExprFx(slot, "WuWaLiveExprFx:replace");
+            try
+            {
+                object sys = b.EffectSystemInstance.GetValue(null, null);
+                if (sys == null) { Trace("EXPR_FX_NO_SYS slot=" + slot); return; }
+                object transform = b.CompToWorld.Invoke(meshComp, null);
+                object ctx = b.SkeletalContextCtor.Invoke(new object[] { null, worldContext, false });
+                b.SmCtxComp.SetValue(ctx, meshComp);
+                if (b.SmCtxSyncTime != null) b.SmCtxSyncTime.SetValue(ctx, false);
+                if (b.SmCtxSyncScale != null) b.SmCtxSyncScale.SetValue(ctx, true);
+                if (b.CtxSourceObject != null) b.CtxSourceObject.SetValue(ctx, worldContext, null);
+                if (b.CtxCreateFromType != null && b.CreateFromAn != null)
+                    b.CtxCreateFromType.SetValue(ctx, b.CreateFromAn, null);
+                object[] args = new object[]
+                {
+                    worldContext, transform, target, "[WuWaLiveExprFx]",
+                    ctx, b.FightEffectType, null, null, null, false, false
+                };
+                int handle = (int)b.SpawnEffect.Invoke(sys, args);
+                if (handle == 0)
+                {
+                    args[5] = b.SceneEffectType;
+                    handle = (int)b.SpawnEffect.Invoke(sys, args);
+                }
+                if (handle == 0)
+                {
+                    Trace("EXPR_FX_ZERO slot=" + slot + " path=" + target);
+                    return;
+                }
+                exprFxSlots[slot] = new ExprFxEntry { Handle = handle, Path = target, MeshComp = meshComp };
+                Trace("EXPR_FX_SPAWN_OK slot=" + slot + " handle=" + handle + " path=" + target);
+            }
+            catch (Exception error)
+            {
+                Trace(Describe("EXPR_FX_FAILED", error) + " slot=" + slot + " path=" + target);
+            }
+            }
+            catch (Exception outer)
+            {
+                Trace("EXPR_FX_OUTER " + outer.ToString().Replace('\r', ' ').Replace('\n', ' '));
+            }
+        }
+
+        private static void TickExprFx()
+        {
+            if (exprFxSlots.Count == 0) return;
+            CrossFxBindings b = crossFxApi;
+            if (b == null || b.GetEffectActor == null || b.ExtIsValid == null
+                || b.ExtAttachToComponent == null || b.KeepRelativeRule == null) return;
+            object sys = null;
+            try { sys = b.EffectSystemInstance.GetValue(null, null); } catch { return; }
+            if (sys == null) return;
+            if (b.HeadNameObj == null && b.FNameFromStringCtor != null)
+                b.HeadNameObj = b.FNameFromStringCtor.Invoke(new object[] { "Bip001Head" });
+            if (b.HeadNameObj == null) return;
+            List<int> drop = null;
+            foreach (var kv in exprFxSlots)
+            {
+                ExprFxEntry entry = kv.Value;
+                if (entry == null || entry.Handle == 0 || !ValidObject(entry.MeshComp))
+                {
+                    if (drop == null) drop = new List<int>();
+                    drop.Add(kv.Key);
+                    continue;
+                }
+                if (entry.Attached) continue;
+                if (entry.AttachAttempts >= 60)
+                {
+                    if (drop == null) drop = new List<int>();
+                    drop.Add(kv.Key);
+                    Trace("EXPR_FX_ATTACH_TIMEOUT slot=" + kv.Key + " handle=" + entry.Handle);
+                    continue;
+                }
+                entry.AttachAttempts++;
+                try
+                {
+                    object oneOf = b.GetEffectActor.Invoke(sys, new object[] { entry.Handle });
+                    if (oneOf != null && (bool)b.ExtIsValid.Invoke(null, new[] { oneOf }))
+                    {
+                        object attached = b.ExtAttachToComponent.Invoke(null, new object[] {
+                            oneOf, entry.MeshComp, b.HeadNameObj,
+                            b.KeepRelativeRule, b.KeepRelativeRule, b.KeepRelativeRule, false
+                        });
+                        if (attached is bool && !(bool)attached) continue;
+                        if (b.ExtSetActorRelativeTransform != null && b.QuatCtor != null
+                            && b.VecDoubleCtor != null && b.VecFloatCtor != null
+                            && b.TransformDoubleCtor != null && b.HitResultType != null)
+                        {
+                            object fq = b.QuatCtor.Invoke(new object[] { 0f, 0f, 0f, 1f });
+                            object fv = b.VecDoubleCtor.Invoke(new object[] { 0.0, 0.0, 0.0 });
+                            object fs = b.VecFloatCtor.Invoke(new object[] { 1f, 1f, 1f });
+                            object relTf = b.TransformDoubleCtor.Invoke(new[] { fq, fv, fs });
+                            object hitResult = Activator.CreateInstance(b.HitResultType);
+                            b.ExtSetActorRelativeTransform.Invoke(null, new object[] { oneOf, relTf, false, hitResult, true });
+                        }
+                        entry.Attached = true;
+                        Trace("EXPR_FX_ATTACH_OK slot=" + kv.Key + " handle=" + entry.Handle + " sock=Bip001Head");
+                    }
+                }
+                catch (Exception error)
+                {
+                    entry.AttachAttempts = 60;
+                    Trace(Describe("EXPR_FX_ATTACH_FAILED", error) + " slot=" + kv.Key + " handle=" + entry.Handle);
+                }
+            }
+            if (drop != null)
+                for (int i = 0; i < drop.Count; ++i)
+                    StopExprFx(drop[i], "WuWaLiveExprFx:target_lost");
         }
     }
 }

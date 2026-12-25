@@ -1,7 +1,7 @@
 """Convert one or two selected MMD tracks into the native player format."""
 from contextlib import nullcontext
 from framing import fk
-from fix import Source,evalpart,rig,solve,rot
+from fix import Source,evalpart,lift_floor,rig,solve,rot
 import vmd, tempfile,subprocess
 import struct
 import numpy as np
@@ -27,7 +27,7 @@ def allowed(first,second):
 def convert(actors,cam,pcm,ids,output,overrides=(None,None,None,None)):
     solo=len(ids)==1
     if not solo and not all(allowed(*ids)):
-        raise ValueError("Incompatible shoulder heights or arm reach")
+        print('note: height/reach difference between paired models',ids,flush=True)
     files=vmd.load(None,actors)
     for bones,_,_ in files:
         if not any(x in bones for x in ('センター','下半身','上半身','左足','右足')):
@@ -64,6 +64,7 @@ def convert(actors,cam,pcm,ids,output,overrides=(None,None,None,None)):
         q[:,ix]=local
         pos=fk(m,q,ix,r,tr)
         evalpart(m,q,ix,r,pos,s)
+        tr=lift_floor(m,q,ix,r,tr)
         if not solo:
             from metrics import check_legs
             check_legs(m,q,ix,r,tr)

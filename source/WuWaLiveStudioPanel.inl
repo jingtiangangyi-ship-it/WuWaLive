@@ -212,12 +212,13 @@
             std::vector<int> indices;
             indices.reserve(std::size(wuwa_live_duo::roles));
             for(int i=0;i<int(std::size(wuwa_live_duo::roles));++i){
-                if(mmd&&!wuwa_live_mmd::supported_model(i))continue;
+                if(!wuwa_live_duo::owns_model(i)||(mmd&&!wuwa_live_mmd::supported_model(i)))continue;
                 const auto& r=wuwa_live_duo::roles[i];
                 if(!q.empty()&&lower_str(r.zh).find(q)==std::string::npos
                    &&lower_str(r.en).find(q)==std::string::npos)continue;
                 indices.push_back(i);
             }
+            if(indices.empty()&&q.empty())ui::muted(zh?"暂无已确认持有的角色或服装":"No confirmed characters or outfits.");
             constexpr size_t cols=6,per_page=18;
             const size_t pages=indices.empty()?1:(indices.size()+per_page-1)/per_page;
             if(partner_picker_page_>=pages)partner_picker_page_=pages-1;

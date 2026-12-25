@@ -353,7 +353,7 @@ struct Viewport {
             lastExpression=expression;
             shaped.clear();
 #if __has_include("WuWaLiveOral.hpp")
-            if(tongue[0]){
+            if(tongue[0]&&request->model<int(std::size(oralRanges))){
                 shaped.resize(size);
                 for(unsigned i=0;i<size;++i)shaped[i]=vertices[i].point;
                 const auto range=oralRanges[request->model];

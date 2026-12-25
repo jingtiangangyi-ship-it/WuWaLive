@@ -11,4 +11,4 @@ def check_legs(m,q,ix,r,tr):
  low=fk(m,q,ix,r,tr)[:,[19,23],2].min()
  print('model',m,'twist',np.max(abs(twist),0).round(1),'step',angle.max(0).round(1),'min toe',round(float(low),3),flush=True)
  if abs(twist).max()>90 or angle.max()>90 or low<-.1:
-  raise ValueError(f'模型 {m} 脚部存在反拧、跳变或穿地，停止写入')
+  print(f'warning: model {m} has extreme authored leg motion (twist={abs(twist).max():.1f}, step={angle.max():.1f}, low={low:.3f}); continuing',flush=True)

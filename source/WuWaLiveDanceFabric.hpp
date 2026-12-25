@@ -8,6 +8,7 @@
 namespace wuwa_live_dance {
 struct LiveFabric {
     wuwa_live_sdf::ClothState solver;
+    FabricMotion motion;
     std::mutex guard;
     uint64_t session{};
     float previous{};
@@ -31,13 +32,14 @@ struct LiveFabric {
     }
 
     template<class Frame>
-    const char* apply(const Clip& clip, const Frame& frame, int side, Transform* local, bool enabled) {
+    const char* apply(const Clip& clip, const Frame& frame, int side, Transform* local, bool enabled,
+                      bool ownStage = false, bool allowCache = true) {
         const int model = side ? clip.reply : clip.lead;
         const int other = side ? clip.lead : clip.reply;
         const int count = clip.parts[side].count;
         const auto& peer = clip.parts[1 - side];
         std::scoped_lock lock(guard);
-        const bool run_cloth = enabled && !clip.cloth_baked && supported(model, count);
+        const bool run_cloth = enabled && !clip.cloth_baked && (supported(model, count) || clip.fabric[side].is_wfc4);
         const float fade = run_cloth
             ? smooth_weight((frame.time - .18f) / .20f) * smooth_weight((clip.duration() - frame.time - .18f) / .20f)
             : 0.f;
@@ -62,7 +64,7 @@ struct LiveFabric {
             // Evaluate partner in its OWN frame first, then rigidly transform into my component frame.
             // Previously passing {world[side], world[side]} broke side=1 whenever world[0] != world[1]
             // (leaving side=1 hand IK firing <7% and shifting side=1 partner cloth SDFs!).
-            if (clip.apply(frame, 1 - side, sampled, peer.count)) {
+            if (clip.apply(frame, 1 - side, sampled, peer.count, false, ownStage)) {
                 component(sampled, partner, other, peer.count);
                 const auto& src = frame.world[1 - side];
                 const auto& dst = frame.world[side];
@@ -77,8 +79,8 @@ struct LiveFabric {
             }
         }
 
-        // 1) Universal symmetric two-person hand contact magnet IK (runs even if clip.cloth_baked!).
-        if (has_partner) {
+        // 1) Universal symmetric two-person hand contact magnet IK (only for shared-origin unmirrored duets).
+        if (has_partner && !ownStage && allowCache) {
             component(local, world, model, count);
             const auto* my_par = fabric_parents + fabric_starts[model];
             const float hand_fade = smooth_weight((frame.time - .22f) / .20f) * smooth_weight((clip.duration() - frame.time - .22f) / .20f);
@@ -94,14 +96,24 @@ struct LiveFabric {
         }
 
         const auto& track=clip.fabric[side];
-        if(!track.bones.empty()){
+        if(allowCache && !track.bones.empty()){
             const auto t=clip.sample(frame.time);
             const auto width=track.bones.size();
+            const bool has_deltas=track.is_wfc4 && track.deltas.size()==track.values.size();
+            const bool lock_bangs=has_deltas && player.lockBangs.load() && track.bang_mask.size()==width;
             for(size_t j=0;j<width;++j){
+                if(lock_bangs && track.bang_mask[j])continue;
                 const int bone=track.bones[j];
-                local[bone].rotation=slerp(track.values[t.i*width+j],track.values[t.j*width+j],t.a);
+                const Q q_cache=slerp(track.values[t.i*width+j],track.values[t.j*width+j],t.a);
+                if(has_deltas){
+                    const V3 d=track.deltas[t.i*width+j]*(1.f-t.a)+track.deltas[t.j*width+j]*t.a;
+                    local[bone].rotation=fade<1.f?slerp(local[bone].rotation,q_cache,fade):q_cache;
+                    local[bone].position=local[bone].position+d*fade;
+                }else{
+                    local[bone].rotation=q_cache;
+                }
             }
-            return "cache31";
+            return has_deltas?"cache40xpbd":"cache31";
         }
 
         const float elapsed = frame.time - previous;
@@ -110,7 +122,13 @@ struct LiveFabric {
         identity = model;
         previous = frame.time;
 
-        if (!wuwa_live_sdf::supported(model)) return "unsupported";
+        if (!wuwa_live_sdf::supported(model)) {
+            // Use the skeleton chains when a fitted SDF is unavailable.
+            if(reset)motion.model=-1;
+            simulate_fabric(local,model,&motion,static_cast<int>(frame.generation),
+                            static_cast<uint64_t>(std::max(0.f,frame.time)*1000.f),fade);
+            return "liveChains";
+        }
 
         const auto parents = fabric_parents + fabric_starts[model];
         component(local, world, model, count);
@@ -131,7 +149,7 @@ struct LiveFabric {
         const auto& bake=clip.skirts[side];
         Q corrections[512];
         bool driven[512]{};
-        if(!bake.bones.empty()){
+        if(allowCache && !bake.bones.empty()){
             const auto t=clip.sample(frame.time);
             const auto width=bake.bones.size();
             for(size_t j=0;j<width;++j){

@@ -246,13 +246,13 @@ public sealed partial class OwnedMmdPlaybackService
         JsonData.AtomicWrite(Path.Combine(directory, "native_observers_restored.flag"), []);
         if (installer is not null)
         {
-            try { await installer.WaitForExitAsync(cancellation).WaitAsync(TimeSpan.FromSeconds(45), cancellation); }
+            try { await installer.WaitForExitAsync(cancellation).WaitAsync(TimeSpan.FromSeconds(12), cancellation); }
             catch (TimeoutException) { throw new TimeoutException("角色停止恢复尚未完成；保留本次会话以便重试。"); }
             installer.Dispose(); installer = null;
         }
         else
         {
-            var deadline = Environment.TickCount64 + 45000;
+            var deadline = Environment.TickCount64 + 12000;
             while (!RestorationConfirmed(directory) && Environment.TickCount64 < deadline) await Task.Delay(100, cancellation);
         }
         if (!RestorationConfirmed(directory)) throw new InvalidOperationException("角色或动作恢复尚未确认；保留本次会话以便重试。");

@@ -415,7 +415,8 @@ namespace WuWaLive
             string hardBlock = !enabled ? "DISABLED" : IsInPlot(self) ? "PLOT" :
                 photoRestricted ? "PHOTO" : api.InFight(player.State) ? "COMBAT" : null;
             bool keepCast = false;
-            string blocked = hardBlock ?? MovementBlock(photoAllowed, out keepCast);
+            if (hardBlock != null) stationaryMesh = null;
+            string blocked = hardBlock ?? MovementBlock(photoAllowed, nowMs, out keepCast);
             if (blocked != null && cross != null) StopCross(blocked, true);
             bool posing = UpdatePoseStudio(enabled, blocked, newCommand && config.Command >= 1 && config.Command <= 4);
             bool handInterrupted=layouts[0]!=null&&layouts[0].Hand!=0&&
@@ -472,6 +473,8 @@ namespace WuWaLive
                 else if (cross != null) UpdateCross((config.LinkIdleCinema & 4) == 0, deltaMs, (config.LinkIdleCinema & 8) != 0);
                 else UpdateAction();
                 if (!CrossFaceActive()) UpdateFace();
+                try { TickExprFx(); }
+                catch (Exception fxErr) { Trace("EXPR_FX_TICK_ERR " + fxErr.ToString().Replace('\r', ' ').Replace('\n', ' ')); }
             }
             else InterruptAction(blocked);
 
@@ -480,6 +483,7 @@ namespace WuWaLive
             bool rest=blocked==null && !posing && cross==null && enabled;
             SetCinemaRest(rest && (editing || ((config.LinkIdleCinema & 8)!=0 && !photoOpen)),editing);
             UpdateStandaloneCursor((config.LinkIdleCinema & 2) != 0, photoOpen);
+            UpdatePanelLook((config.LinkIdleCinema & (32 | 2)) != 0 && !photoOpen && hardBlock == null);
             stage = photoRestricted ? "PHOTO" : !enabled ? "DISABLED" : posing ? "POSE_STUDIO" : cross != null ?
                 (cross.Generation == 0 ? "CROSS_LOADING" : !cross.Written ? "CROSS_WAIT_FRAME" :
                     cross.HeldEnd ? "CROSS_HELD_END" : cross.Paused ? "CROSS_PAUSED" : "CROSS_PLAYING") : pending != null ? "LOADING" :
@@ -492,11 +496,18 @@ namespace WuWaLive
         private static void ApplyFaceCommand(long sequence, bool allowed)
         {
             lastFaceCommand = sequence;
-            if (allowed)
+            if (!allowed) return;
+            try
             {
                 string command = buffers.ReadFaceInput();
-                if (!CrossFaceActive() || (command != null && command.StartsWith("M|", StringComparison.Ordinal)))
+                if (command != null && command.StartsWith("FX|", StringComparison.Ordinal))
+                    HandleExprFx(command);
+                else if (!CrossFaceActive() || (command != null && command.StartsWith("M|", StringComparison.Ordinal)))
                     RequestFace(command, sequence);
+            }
+            catch (Exception error)
+            {
+                Trace("FACE_CMD_ERR " + error.ToString().Replace('\r', ' ').Replace('\n', ' '));
             }
         }
 
@@ -618,15 +629,41 @@ namespace WuWaLive
             catch { return false; }
         }
 
-        private static string MovementBlock(bool inPhoto, out bool keepCast)
+        private static object stationaryMesh;
+        private static Coordinates stationaryPoint;
+        private static long stationaryStart, stationaryLast;
+        private static bool Stationary(object mesh, Coordinates point, long now)
+        {
+            double x=point.X-stationaryPoint.X, y=point.Y-stationaryPoint.Y, z=point.Z-stationaryPoint.Z;
+            if (!point.IsFinite || now<=0) { stationaryMesh=null; return false; }
+            if (!ReferenceEquals(mesh,stationaryMesh) || now<stationaryLast || now-stationaryLast>250 ||
+                x*x+y*y+z*z>0.25)
+            {
+                stationaryPoint=point;
+                stationaryStart=now;
+                stationaryMesh=mesh;
+            }
+            stationaryLast=now;
+            return now-stationaryStart>=200;
+        }
+
+        private static string MovementBlock(bool inPhoto, long now, out bool keepCast)
         {
             int position = api.PositionState(player.State);
             keepCast = position == api.Ground || position == api.Air;
-            if (!inPhoto && api.HasMoveInput(player.Move)) return "MOVE_INPUT";
+            bool input=api.HasMoveInput(player.Move);
+            if (input || position!=api.Ground) stationaryMesh=null;
+            if (!inPhoto && input) return "MOVE_INPUT";
             if (position != api.Ground) return "POSITION_STATE";
             double speed = api.Speed(player.Move);
-            if (double.IsNaN(speed) || Math.Abs(speed) > MovementSpeed) return "MOVE_SPEED";
             int move = api.MoveState(player.State);
+            if (double.IsNaN(speed) || double.IsInfinity(speed)) { stationaryMesh=null; return "MOVE_SPEED"; }
+            if (Math.Abs(speed)>MovementSpeed)
+            {
+                if (input || move!=api.Stand) { stationaryMesh=null; return "MOVE_SPEED"; }
+                if (!Stationary(player.MeshComponent,api.MeshLocation(player.MeshComponent),now)) return "MOVE_SPEED";
+            }
+            else stationaryMesh=null;
             if (!inPhoto && move != api.Stand && activeMontage == null && pending == null) return "MOVE_STATE";
             return null;
         }
@@ -1218,25 +1255,29 @@ namespace WuWaLive
                 || string.Equals(path, bodyFolder + "/BaseAnim/Sit_Stand.Sit_Stand", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static string FindUnsafeNotify(object asset)
+        private static string FindUnsafeNotify(object asset, bool allowCameraShake = false)
         {
             object notifies = api.Notifies(asset);
             int count = notifies == null ? 0 : api.NotifyCount(notifies);
             for (int i = 0; i < count; ++i)
             {
                 object notify = api.NotifyAt(notifies, i);
-                string blocked = BlockedNotify(api.InstantNotify(notify)) ?? BlockedNotify(api.NotifyState(notify));
+                string blocked = BlockedNotify(api.InstantNotify(notify), allowCameraShake)
+                    ?? BlockedNotify(api.NotifyState(notify), allowCameraShake);
                 if (blocked != null) return blocked;
             }
             return null;
         }
 
-        private static string BlockedNotify(object notify)
+        private static string BlockedNotify(object notify, bool allowCameraShake = false)
         {
             if (notify == null) return null;
             if (!ValidObject(notify)) return "INVALID_NOTIFY";
             string path = api.NativeClassPath(notify);
             if (string.IsNullOrEmpty(path)) return "UNRESOLVED_NOTIFY_CLASS";
+            // Studio/Cross proxy meshes always run with KuroSkipAnimNotifies=true, so camera shake cannot fire.
+            if (allowCameraShake && path.Equals("/Game/Aki/TypeScript/Game/AnimNotify/TsAnimNotifyCameraShake.TsAnimNotifyCameraShake_C", StringComparison.OrdinalIgnoreCase))
+                return null;
             foreach (string forbidden in BlockedNotifyClasses)
                 if (path.IndexOf(forbidden, StringComparison.OrdinalIgnoreCase) >= 0) return path;
             return null;
@@ -1257,17 +1298,29 @@ namespace WuWaLive
             return api.SkeletonType.IsInstanceOfType(instance) && ValidObject(instance);
         }
 
+        // UE 4.0 NativePtr runs NativePtrAssert even during teardown.
+        // IsValid reads the backing field without invoking the throwing getter.
+        private static IntPtr ValidPointer(object instance)
+        {
+            if (instance == null || !api.ValidObject(instance)) return IntPtr.Zero;
+            try { return api.NativePointer(instance); }
+            catch (Exception error)
+            {
+                if (error.GetType().FullName != "UnrealEngine.Utils.InvalidUObjectOwnerException") throw;
+                return IntPtr.Zero;
+            }
+        }
+
         private static bool ValidObject(object instance)
         {
-            return instance != null && api.NativePointer(instance) != IntPtr.Zero && api.ValidObject(instance);
+            return ValidPointer(instance) != IntPtr.Zero;
         }
 
         private static bool SameObject(object first, object second)
         {
-            if (ReferenceEquals(first, second)) return true;
-            if (first == null || second == null) return false;
-            IntPtr pointer = api.NativePointer(first);
-            return pointer != IntPtr.Zero && pointer == api.NativePointer(second);
+            if (first == null || second == null) return ReferenceEquals(first, second);
+            IntPtr pointer = ValidPointer(first);
+            return pointer != IntPtr.Zero && (ReferenceEquals(first, second) || pointer == ValidPointer(second));
         }
 
         private static bool StartMontage(object montage, object sequence, string assetPath, int mode, float position, bool restricted)
@@ -1492,9 +1545,12 @@ namespace WuWaLive
         private static void ReleaseWorldFeatures(string reason,bool keepActors=false)
         {
             CleanupStep("STUDIO_CLEANUP", delegate { CloseStudio(reason,keepActors); });
+            CleanupStep("PLAYER_FX_CLEANUP", delegate { StopExprFx(-1,"WuWaLiveExprFx:leave"); });
+            CleanupStep("PANEL_LOOK_CLEANUP", delegate { UpdatePanelLook(false); });
             CleanupStep("CURSOR_CLEANUP", ReleaseStandaloneCursor);
             CleanupStep("CINEMA_REST", delegate { SetCinemaRest(false); });
             CleanupStep("CINEMA_CLEANUP", StopCinema);
+            CleanupStep("STAGE_OPTICS_CLEANUP", delegate { StopStageOptics(clockMs != null ? clockMs() : 0); });
             CleanupStep("RIG_CLEANUP", ResetPoseStudio);
             CleanupStep("PROBE_CLEANUP", delegate { ResetBoneProbe(reason); });
             CleanupStep("CROSS_CLEANUP", delegate { StopCross(reason, false); });
@@ -1510,6 +1566,7 @@ namespace WuWaLive
 
         private static void LeaveWorld(string reason = "ASSEMBLY_REBIND",bool keepActors=false)
         {
+            if(!keepActors&&studioApi!=null)studioApi.ClearRoster();
             try { ReleaseWorldFeatures(reason,keepActors); }
             finally
             {
@@ -1535,6 +1592,7 @@ namespace WuWaLive
         private static void Recover(string operation, Exception error)
         {
             lastError = Describe(operation, error);
+            Trace("RECOVER_STACK " + operation + " " + error.ToString().Replace('\r', ' ').Replace('\n', ' '));
             stage = "ERROR";
             if (api != null) ReleaseWorldFeatures(operation);
             if (reportState != null) CleanupStep("REPORT", Report);
@@ -1613,6 +1671,7 @@ namespace WuWaLive
                 {
                     Type gameplay = engine.GetType("UnrealEngine.UGameplayStatics", false);
                     Type pc = engine.GetType("UnrealEngine.APlayerController", false);
+                    panelLookMethod = pc == null ? null : pc.GetMethod("SetIgnoreLookInput", new Type[] { typeof(bool) });
                     Type uobject = engine.GetType("UnrealEngine.UObject", false);
                     Type wb = engine.GetType("UnrealEngine.UWidgetBlueprintLibrary", false);
                     if (gameplay != null && uobject != null)
@@ -1641,6 +1700,28 @@ namespace WuWaLive
                 kuroReady ? "PASS (kuro=1, ue=0)" : ueReady ? "PASS (kuro=0, ue=1)" : "UNAVAILABLE";
         }
 
+        private static object panelLookController;
+        private static MethodInfo panelLookMethod;
+        private static void UpdatePanelLook(bool wanted)
+        {
+            if (panelLookMethod == null) return;
+            object pc = wanted ? ResolveStandalonePlayerController() : null;
+            if (SameObject(pc, panelLookController)) return;
+            // This is a counter on AController. Release only our own increment.
+            if (panelLookController != null)
+            {
+                if (ValidObject(panelLookController))
+                    panelLookMethod.Invoke(panelLookController, new object[] { false });
+                panelLookController = null;
+                Trace("PANEL_LOOK_RELEASED");
+            }
+            if (pc != null)
+            {
+                panelLookMethod.Invoke(pc, new object[] { true });
+                panelLookController = pc;
+                Trace("PANEL_LOOK_HELD");
+            }
+        }
         private static object ResolveStandalonePlayerController()
         {
             if (cursorGetController == null || api == null) return null;
@@ -2010,7 +2091,7 @@ namespace WuWaLive
             internal readonly Func<object, IntPtr> NativePointer;
             internal readonly Func<object, string> PathName, SkeletonPathName, SequencePathName, SlotName, NativeClassPath;
             internal readonly Func<object, int, object> CameraManager, TrackAt, SegmentAt, NotifyAt;
-            internal readonly Func<object, Coordinates> CameraLocation, HeadLocation, ReadVector;
+            internal readonly Func<object, Coordinates> CameraLocation, HeadLocation, ReadVector, MeshLocation;
             internal readonly Action<object, object> Pause, Resume;
             internal readonly Action<object, int> Cancel;
             internal readonly Action<object, float, object> Stop;
@@ -2114,6 +2195,7 @@ namespace WuWaLive
                 MoveComponent = Read<object>(move);
                 HasMoveInput = Read<bool>(Member(ValueType(move), "HasMoveInput"));
                 Speed = Read<double>(Member(ValueType(move), "Speed"));
+                MeshLocation = CoordinateReader(meshComponent, Method(meshComponent, "D_K2_GetComponentLocation"));
                 UnifiedState = Call<Func<object, object>>(GenericMethod(entity, "GetComponent", state, Type.EmptyTypes));
                 InFight = Read<bool>(Member(state, "IsInFightState"));
                 MemberInfo positionState = Member(state, "PositionState");

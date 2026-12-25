@@ -396,6 +396,10 @@ public:
         auto& d=wuwa_live_duo::desk;
         std::scoped_lock lock(d.mutex);
         constexpr int first=wuwa_live_duo::max_guests;
+        if(slot==-1){
+            d.refresh_roster(reason?reason:"");
+            return 0;
+        }
         if(slot<0 || slot>=first+int(d.stage.actors.size()))return revision;
         if(slot>=first){
             const int index=slot-first;
@@ -537,6 +541,7 @@ public:
             if (look_at_camera) *look_at_camera = 0;
             if (link_idle_cinema) *link_idle_cinema =
                 (wuwa_live_state::bus.panel_visible.load() ? 16 : 0) |
+                (wuwa_live_state::bus.live_canvas_visible.load() && !wuwa_live_state::bus.host_fused.load() ? 32 : 0) |
                 (wuwa_live_state::bus.standalone_cursor_wanted.load(std::memory_order_acquire) ? 2 : 0) |
                 (v.cross_fx_enabled ? 0 : 4) |
                 (cam.idle_cinema_active && v.appreciation_enabled &&
@@ -624,7 +629,13 @@ private:
         std::memcpy(b.reference.data(), target_pose, sizeof(b.reference));
         std::copy_n(target_tips, b.tip_index.size(), b.tip_index.begin());
         std::memcpy(b.tip_reference.data(), target_tips + bones::cross_tips, sizeof(b.tip_reference));
+        if (slot >= 100 && slot < 100 + bones::DuoPose::max_cast)
+            return bones::duo_pose.bind_cast(slot - 100, b) ? 1 : 0;
         return bones::duo_pose.bind_mirror(slot, b) ? 1 : 0;
+    }
+
+    static void __cdecl publish_cast_world(int index, const wuwa_live_native_bones::handhold::World* world) noexcept {
+        if (world) wuwa_live_native_bones::duo_pose.publish_cast_world(index, *world);
     }
 
     template<bool Guest>
@@ -682,8 +693,14 @@ private:
             auto& st=d.stage;
             if(d.enabled||!st.hand||st.kind!=kind||st.actors[st.lead].session!=session||!st.place_pair(result*.01f))return -1;
             auto& pose=wuwa_live_native_bones::duo_pose;
-            pose.castSlots[0].store(st.lead);
-            pose.castSlots[1].store(st.reply);
+            if(kind==wuwa_live_duo::Duet&&st.castCount>0){
+                for(int k=0;k<wuwa_live_native_bones::DuoPose::max_cast;++k)
+                    pose.castSlots[k].store(k<st.castCount?st.castSlots[k]:-1);
+            }else{
+                pose.castSlots[0].store(st.lead);
+                pose.castSlots[1].store(st.reply);
+                for(int k=2;k<wuwa_live_native_bones::DuoPose::max_cast;++k)pose.castSlots[k].store(-1);
+            }
         }
         return result;
     }
@@ -703,16 +720,40 @@ private:
         }
         case 45: {
             auto& dance=wuwa_live_dance::player;
+            const int g=static_cast<int>(generation);
+            auto ens=dance.ensemble.load();
+            if(ens&&g>=0){
+                const int p=g/3, w=g%3;
+                if(p<ens->count&&ens->members[p].clip){
+                    const auto& m=ens->members[p];
+                    return m.clip->face_word((std::min)(dance.time.load(),m.clip->duration()),m.clipSide*3+w);
+                }
+                return 0;
+            }
             auto clip=dance.active.load();
-            return clip?clip->face_word(dance.time.load(),static_cast<int>(generation)):0;
+            return clip?clip->face_word(dance.time.load(),g):0;
         }
         case 46: {
             auto& dance=wuwa_live_dance::player;
+            const int g=static_cast<int>(generation);
+            auto ens=dance.ensemble.load();
+            if(ens&&g>=0){
+                const int p=g/45, w=g%45;
+                if(p<ens->count&&ens->members[p].clip){
+                    const auto& m=ens->members[p];
+                    return m.clip->face_word_v2((std::min)(dance.time.load(),m.clip->duration()),m.clipSide*45+w,dance.assistGaze.load());
+                }
+                return 0;
+            }
             auto clip=dance.active.load();
-            return clip?clip->face_word_v2(dance.time.load(),static_cast<int>(generation),dance.assistGaze.load()):0;
+            return clip?clip->face_word_v2(dance.time.load(),g,dance.assistGaze.load()):0;
         }
         case 47: {
             auto& dance=wuwa_live_dance::player;
+            const int p=static_cast<int>(generation);
+            auto ens=dance.ensemble.load();
+            if(ens&&p>=0&&p<ens->count&&ens->members[p].clip)
+                return ens->members[p].clip->has_faces_v2()?1:0;
             auto clip=dance.active.load();
             return (clip&&clip->has_faces_v2())?1:0;
         }
@@ -1035,7 +1076,7 @@ public:
             if (!root_domain) { publish_bridge_status(); return; }
 
             if (!mono<void*>("mono_thread_current")) {
-                mono<void*>("mono_thread_attach", root_domain);
+                if (!mono<void*>("mono_thread_attach", root_domain)) throw std::runtime_error("Mono thread attach failed");
                 thread_attached_ = true;
             }
             auto* domain = mono<void*>("mono_domain_get");
@@ -1067,29 +1108,36 @@ public:
                 throw std::runtime_error("Embedded WuWaLiveHost.bin missing");
             }
             const auto candidates = host_dll_candidates(game_dir_);
-            void* host_img{};
             std::string last_extract_err;
+            bool verified=false;
             for (const auto& candidate : candidates) {
                 try {
-                    stage_ = "EXTRACT_HOST_DLL";
                     write_verified_file(candidate, embedded_host_data_, embedded_host_size_, host_sha256_);
-                    stage_ = "LOAD_HOST_ASSEMBLY";
-                    const std::string open_path = mono_open_path_string(candidate);
-                    auto* host_asm = mono<void*>("mono_domain_assembly_open", domain, open_path.c_str());
-                    host_img = host_asm ? mono<void*>("mono_assembly_get_image", host_asm) : nullptr;
-                    if (host_img) {
-                        host_dll_path_ = candidate;
-                        write_log("HOST_DLL_LOADED path=" + open_path);
-                        break;
-                    }
-                    last_extract_err = "mono_domain_assembly_open returned null for " + open_path;
+                    host_dll_path_=candidate;
+                    verified=true;
+                    break;
                 } catch (const std::exception& err) {
                     last_extract_err = err.what();
                 }
             }
-            if (!host_img) {
-                throw std::runtime_error(last_extract_err.empty() ? "mono_domain_assembly_open returned null" : last_extract_err);
-            }
+            if (!verified) throw std::runtime_error(last_extract_err);
+
+            // Keep the verified cache for diagnostics. Give Mono its own copy of
+            // the same bytes instead of resolving the DLL through the game file loader.
+            stage_ = "OPEN_HOST_IMAGE";
+            write_log("HOST_IMAGE_BEGIN");
+            const auto open_path=mono_open_path_string(host_dll_path_);
+            int status=0;
+            auto* image=mono<void*>("mono_image_open_from_data",embedded_host_data_,
+                static_cast<uint32_t>(embedded_host_size_),1,&status);
+            if(!image)throw std::runtime_error("Host image rejected: "+std::to_string(status));
+            stage_ = "LOAD_HOST_ASSEMBLY";
+            write_log("HOST_IMAGE_OPEN");
+            auto* host_asm=mono<void*>("mono_assembly_load_from",image,open_path.c_str(),&status);
+            mono<void>("mono_image_close",image);
+            auto* host_img=host_asm?mono<void*>("mono_assembly_get_image",host_asm):nullptr;
+            if(!host_img)throw std::runtime_error("Host assembly rejected: "+std::to_string(status));
+            write_log("HOST_DLL_LOADED path="+open_path);
 
             auto* host_cls = mono<void*>("mono_class_from_name", host_img, "WuWaLive", "LiveHost");
             auto* bind_m = host_cls ? mono<void*>("mono_class_get_method_from_name", host_cls, "BindAssemblies", 3) : nullptr;
@@ -1188,6 +1236,13 @@ public:
                 void* mirror_args[]{&mirror_fn};
                 mono<void*>("mono_runtime_invoke",init_mirror,static_cast<void*>(nullptr),mirror_args,&exc);
                 if(exc)throw std::runtime_error("InitializeStudioMirror failed");
+            }
+            if(auto* init_ens=mono<void*>("mono_class_get_method_from_name",host_cls,"InitializeStudioEnsemble",1);
+               init_ens && signature_matches(init_ens,false,{0x18},0x01)) {
+                uintptr_t world_fn=reinterpret_cast<uintptr_t>(&publish_cast_world);
+                void* ens_args[]{&world_fn};
+                mono<void*>("mono_runtime_invoke",init_ens,static_cast<void*>(nullptr),ens_args,&exc);
+                if(exc)throw std::runtime_error("InitializeStudioEnsemble failed");
             }
 
             auto* init_face = mono<void*>("mono_class_get_method_from_name", host_cls, "InitializeFaceEditor", 1);
@@ -1296,7 +1351,8 @@ public:
             publish_bridge_status();
         } catch (const std::exception& e) {
             last_error_ = e.what();
-            const bool fatal = last_error_.find("BindAssemblies rejected:") != std::string::npos
+            const bool fatal = last_error_.starts_with("Host image rejected:") || last_error_.starts_with("Host assembly rejected:") ||
+                last_error_.find("BindAssemblies rejected:") != std::string::npos
                 || last_error_.find("signature mismatch") != std::string::npos
                 || last_error_.find("entrypoints missing") != std::string::npos;
             if (fatal || ++prepare_failures_ >= 8) {

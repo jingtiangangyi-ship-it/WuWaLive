@@ -12,10 +12,27 @@
 #include <map>
 #include "WuWaLiveRoll.hpp"
 #include "WuWaLiveClothSdf.hpp"
+#include "WuWaLiveVmdCamera.hpp"
+#include "WuWaLiveStageCamera.hpp"
 
 namespace wuwa_live_dance {
 using namespace wuwa_live_pose;
 namespace fs=std::filesystem;
+inline fs::path directory;
+inline fs::path xpbd_root(){
+    if(directory.empty())return {};
+    return directory.parent_path()/L"WuWaLiveMMD"/L"xpbd";
+}
+inline bool xpbd_ready_for(int first,int second){
+    const auto root=xpbd_root();
+    if(root.empty())return false;
+    std::error_code ec;
+    if(!fs::is_regular_file(root/L"xpbd_solver.exe",ec))return false;
+    const auto has_asset=[&](int id){
+        return id>=0&&fs::is_regular_file(root/L"assets"/(L"model_"+std::to_wstring(id)+L".xpa"),ec);
+    };
+    return has_asset(first)&&(second<0||has_asset(second));
+}
 struct View {V3 center,ray;float distance,fov;};
 struct Sample {float a; int i,j;};
 struct Part {
@@ -34,6 +51,9 @@ struct Part {
 struct SkirtBake {
     std::vector<int> bones;
     std::vector<Q> values;
+    std::vector<V3> deltas;
+    std::vector<unsigned char> bang_mask;
+    bool is_wfc4{};
     bool read(std::ifstream& in,int model,int frames){
         using namespace wuwa_live_sdf;
         for(int i=chain_ranges[model];i<chain_ranges[model+1];++i){
@@ -50,12 +70,17 @@ struct SkirtBake {
         return true;
     }
 };
-inline std::atomic<bool> wideFraming{true};
-inline std::atomic<float> heightTrim[2]{};
+inline constexpr int max_cast=6;
+inline std::atomic<float> heightTrim[max_cast]{};
 enum PhysicsChoice { Automatic, Native, Local };
 #include "PhysicsProfiles.inl"
 static_assert(std::size(outfits)==std::size(detail_rigs));
+// Models 0..75 have verified Native39 performance graphs & rigs.json profiles; model 76 (Aimoxishi) uses XPBD Local.
+inline bool has_native_profile(int model){
+    return model>=0&&model<=75&&size_t(model)<std::size(outfits);
+}
 inline int resolvePhysics(int choice,int model){
+    if(!has_native_profile(model))return Local;
     return choice==Automatic?outfits[model]:choice;
 }
 struct Clip {
@@ -63,8 +88,12 @@ struct Clip {
     int nativeSide(int index)const{return nativeMask==2?1:index;}
     int nativeCount()const{return (nativeMask&1)+((nativeMask>>1)&1);}
     float floorShift[2]{};
+    float camHeightOffset[2]{};
     bool playback{};
-    float height(int side)const{return playback?floorShift[side]+heightTrim[side].load():0.f;}
+    float height(int side,int castIndex=-1)const{
+        const int trimIdx=(castIndex>=0&&castIndex<max_cast)?castIndex:side;
+        return playback?floorShift[side]+heightTrim[trimIdx].load():0.f;
+    }
     // Estimate one stage offset from planted shoes. Constant translation
     // preserves the full jump, lift and landing trajectories.
     void prepare_floor(){
@@ -109,12 +138,13 @@ struct Clip {
             }
         }
         playback=true;
+        prepare_camera_height_profile();
     }
     SkirtBake skirts[2], fabric[2];
     fs::path fabric_path;
     unsigned char fitted_sides{},face_sides{};
     int sides()const{return reply<0?1:2;}
-    bool prior_fabric{},layered_fabric{};
+    bool prior_fabric{},layered_fabric{},xpbd_fabric{};
     bool read_fabric(const fs::path& previous={});
     std::vector<int> fabric_bones(int side,bool includeExtras)const;
     static uint64_t checksum(const SkirtBake* tracks,int sides,unsigned char fitted);
@@ -148,6 +178,7 @@ struct Clip {
     bool cloth_baked{},has_clean_cam{},has_music{};
     std::vector<View> camera;
     std::vector<float> cam_roll;
+    VmdCamera vmd_cam;
     std::vector<char> pcm;
     static constexpr int kExprCount = 180;
     static_assert(std::size(wuwa_live_pose::expressions) == kExprCount, "WW 180 expression count");
@@ -298,6 +329,15 @@ struct Clip {
                 }
             }
         }
+        vmd_cam.clear();
+        {
+            std::error_code vmd_ec;
+            fs::path vmd_file=folder/L"source"/L"camera.vmd";
+            if(!fs::is_regular_file(vmd_file,vmd_ec))vmd_file=folder/L"camera.vmd";
+            if(fs::is_regular_file(vmd_file,vmd_ec)&&vmd_cam.parse_file(vmd_file)){
+                if(!vmd_cam.calibrate_against(camera))vmd_cam.clear();
+            }
+        }
         const auto facial=folder/L"face.bin";
         faces.clear();
         v2_format=false;
@@ -394,10 +434,15 @@ struct Clip {
         }
         skirts[0]={};skirts[1]={};
         fabric[0]={};fabric[1]={};
-        fabric_path.clear();fitted_sides=0;prior_fabric=layered_fabric=false;
+        fabric_path.clear();fitted_sides=0;prior_fabric=layered_fabric=xpbd_fabric=false;
         if(!cloth_baked){
             const auto key=fs::path(skirt_name()).replace_extension(".wfc");
-            fabric_path=folder/L".fabric31"/key;
+            if(xpbd_ready_for(lead,reply)){
+                xpbd_fabric=true;
+                fabric_path=folder/L".fabric40xpbd6"/key;
+            }else{
+                fabric_path=folder/((lead==76||reply==76)?L".fabric40r13":(lead>=74||reply>=74)?L".fabric40r12":L".fabric31")/key;
+            }
             read_fabric();
         }
         std::ifstream audio(folder/L"music.pcm",std::ios::binary);
@@ -407,15 +452,15 @@ struct Clip {
         return true;
     }
     bool transition(float t)const{return t<.28f||t>duration()-.28f;}
-    template<class Frame> bool apply(const Frame& f,int side,Transform* dst,int n,bool firstPerson=false)const{
+    template<class Frame> bool apply(const Frame& f,int side,Transform* dst,int n,bool firstPerson=false,bool ownStage=false,int castIndex=-1)const{
         const auto& p=parts[side];
         if(n!=p.count)return false;
         const auto t=sample(f.time);
         const float* a=p.at(t.i);const float* b=p.at(t.j);
-        const auto& w=f.world[side];const auto& origin=f.world[0];
-        const Q stage=origin.rotation*parts[0].basis;
-        const Q relative=inverse(w.rotation)*stage*inverse(p.basis);
-        const V3 shift{float(origin.x-w.x),float(origin.y-w.y),float(origin.z-w.z)};
+        const auto& w=f.world[side];const auto& origin=ownStage?w:f.world[0];
+        const Q stage=origin.rotation*(ownStage?p.basis:parts[0].basis);
+        const Q relative=ownStage?Q{}:(inverse(w.rotation)*stage*inverse(p.basis));
+        const V3 shift=ownStage?V3{}:V3{float(origin.x-w.x),float(origin.y-w.y),float(origin.z-w.z)};
         if(!(length(shift)<4400&&std::abs(w.scale.x-1)<.001f&&std::abs(w.scale.y-1)<.001f&&std::abs(w.scale.z-1)<.001f))return false;
         // During a confirmed POV the viewed body must share the camera's authored
         // stage space, not travel hundreds of cm from its idle placement in 280 ms.
@@ -426,35 +471,151 @@ struct Clip {
             V3 pos=p.bind[j];
             if(!j){
                 q=relative*q;
-                pos=rotate(inverse(w.rotation),shift+V3{0,0,height(side)})+rotate(relative,pos+V3{a[0],a[1],a[2]}*(1-t.a)+V3{b[0],b[1],b[2]}*t.a);
+                pos=rotate(inverse(w.rotation),shift+V3{0,0,height(side,castIndex)})+rotate(relative,pos+V3{a[0],a[1],a[2]}*(1-t.a)+V3{b[0],b[1],b[2]}*t.a);
             }
             dst[j].position=dst[j].position*(1-weight)+pos*weight;
             dst[j].rotation=slerp(dst[j].rotation,q,weight);
         }
         return true;
     }
+    void baked_cam_pose(int idx,V3& pos,V3& dir,float& roll,float& fov)const noexcept{
+        const int k=std::clamp(idx,0,int(camera.size())-1);
+        const auto& c=camera[k];
+        dir=unit(c.ray)*(c.distance>0.f?-1.f:1.f);
+        pos=c.center-dir*std::abs(c.distance);
+        roll=cam_roll.empty()?0.f:cam_roll[k];
+        fov=c.fov;
+    }
+    static V3 slerp_dir(V3 a,V3 b,float u)noexcept{
+        a=unit(a);b=unit(b);
+        const float d=std::clamp(dot(a,b),-1.f,1.f);
+        if(d>0.9995f)return unit(a*(1.f-u)+b*u);
+        if(d<-0.9995f)return a;
+        const float ang=std::acos(d);
+        const float s=std::sin(ang);
+        return unit(a*(std::sin((1.f-u)*ang)/s)+b*(std::sin(u*ang)/s));
+    }
     bool is_camera_cut(int i,int j)const{
-        const auto& a=camera[i];const auto& b=camera[j];
-        const float ra=cam_roll.empty()?0.f:cam_roll[i];
-        const float rb=cam_roll.empty()?0.f:cam_roll[j];
-        const V3 pa=a.center-unit(a.ray)*(a.distance>0?-1.f:1.f)*std::abs(a.distance);
-        const V3 pb=b.center-unit(b.ray)*(b.distance>0?-1.f:1.f)*std::abs(b.distance);
-        return dot(unit(a.ray),unit(b.ray))<.90f||
-               length(b.center-a.center)>45.f||
-               length(pb-pa)>45.f||
-               std::abs(b.distance-a.distance)>65.f||
-               std::abs(b.fov-a.fov)>4.f||
-               std::abs(std::remainder(rb-ra,360.f))>3.f;
+        if(camera.empty())return true;
+        if(vmd_cam.valid)return vmd_cam.has_cut_between(float(i)/60.f,float(j)/60.f);
+        const int n=int(camera.size());
+        i=std::clamp(i,0,n-1);j=std::clamp(j,0,n-1);
+        if(i==j)return false;
+        V3 pa{},da{},pb{},db{};float ra{},fa{},rb{},fb{};
+        baked_cam_pose(i,pa,da,ra,fa);
+        baked_cam_pose(j,pb,db,rb,fb);
+        const V3 v_curr=pb-pa;
+        const float dpos=length(v_curr);
+        const float dang=std::acos(std::clamp(dot(da,db),-1.f,1.f))/radians;
+        const float droll=std::abs(std::remainder(rb-ra,360.f));
+        const float dfov=std::abs(fb-fa);
+        if(dpos<=38.f&&dang<=18.f&&droll<=3.5f&&dfov<=3.5f)return false;
+        // Second-order velocity-continuity check: high-speed whips/zooms match neighboring step velocity!
+        auto neighbor_ok=[&](int n0,int n1){
+            if(n0<0||n1<0||n0>=n||n1>=n||n0==n1)return false;
+            V3 p0{},d0{},p1{},d1{};float r0{},f0{},r1{},f1{};
+            baked_cam_pose(n0,p0,d0,r0,f0);
+            baked_cam_pose(n1,p1,d1,r1,f1);
+            const V3 vn=p1-p0;
+            const float dn=length(vn);
+            const float an=std::acos(std::clamp(dot(d0,d1),-1.f,1.f))/radians;
+            const float rn=std::abs(std::remainder(r1-r0,360.f));
+            const float fn=std::abs(f1-f0);
+            const bool pos_ok=(dpos<=38.f)||(dn>1.f&&dpos<=2.35f*dn+18.f&&dot(v_curr,vn)/(dpos*dn)>0.68f);
+            const bool ang_ok=(dang<=18.f)||(dang<=2.35f*an+8.f);
+            const bool roll_ok=(droll<=3.5f)||(droll<=2.35f*rn+2.5f);
+            const bool fov_ok=(dfov<=3.5f)||(dfov<=2.35f*fn+2.5f);
+            return pos_ok&&ang_ok&&roll_ok&&fov_ok;
+        };
+        if(j==i+1&&(neighbor_ok(i-1,i)||neighbor_ok(j,j+1)))return false;
+        return true;
     }
     bool is_cut_transition(float prev_time,float cur_time)const{
         if(camera.empty())return true;
+        if(vmd_cam.valid)return vmd_cam.has_cut_between(prev_time,cur_time);
         const int i=sample(prev_time).i;
         const int j=sample(cur_time).i;
         if(i==j)return false;
-        const int lo=std::min(i,j), hi=std::max(i,j);
+        const int lo=(std::min)(i,j), hi=(std::max)(i,j);
         if(hi-lo>4)return true;
         for(int k=lo;k<hi;++k)if(is_camera_cut(k,k+1))return true;
         return false;
+    }
+    void eval_camera_raw(float eval_time,V3& pivot,V3& dir,V3& pos,float& dist,float& fov,float& roll,bool& out_cut)const{
+        if(vmd_cam.valid){
+            const auto s=vmd_cam.eval(eval_time);
+            pivot=s.pivot;dir=s.dir;pos=s.pos;dist=s.distance;fov=s.fov;roll=s.roll;out_cut=s.hard_cut;
+            return;
+        }
+        const auto t=sample(eval_time);
+        auto v=camera[t.i];
+        const auto& next=camera[t.j];
+        roll=cam_roll.empty()?0.f:cam_roll[t.i];
+        const float roll_next=cam_roll.empty()?0.f:cam_roll[t.j];
+        out_cut=is_camera_cut(t.i,t.j);
+        V3 dir_a=unit(v.ray)*(v.distance>0.f?-1.f:1.f);
+        if(!out_cut){
+            const V3 dir_b=unit(next.ray)*(next.distance>0.f?-1.f:1.f);
+            dir=slerp_dir(dir_a,dir_b,t.a);
+            v.center=v.center*(1.f-t.a)+next.center*t.a;
+            v.distance+=(next.distance-v.distance)*t.a;
+            v.fov+=(next.fov-v.fov)*t.a;
+            roll=roll+std::remainder(roll_next-roll,360.f)*t.a;
+        }else{
+            dir=dir_a;
+        }
+        pivot=v.center;
+        dist=std::abs(v.distance);
+        pos=pivot-dir*dist;
+        fov=v.fov;
+    }
+    // Estimate per-actor clip-level portrait height offset (cm) so close-ups preserve
+    // level authored framing across diverse source MMD heights and WuWa body proportions.
+    void prepare_camera_height_profile(){
+        camHeightOffset[0]=camHeightOffset[1]=0.f;
+        if(camera.size()<2||frames<2)return;
+        std::vector<float> samples[2];
+        const int step=(std::max)(1,frames/240);
+        constexpr float ref_aspect=16.f/9.f;
+        for(int f=0;f<frames;f+=step){
+            const float t_sec=float(f)/60.f;
+            V3 piv{},dir{},pos{};float dist{},fov{},roll{};bool cut=false;
+            eval_camera_raw(t_sec,piv,dir,pos,dist,fov,roll,cut);
+            if(std::abs(dir.z)>0.45f)continue;
+            const float vtan=std::tan(.5f*fov*radians);
+            if(!(vtan>0.01f&&vtan<5.f))continue;
+            V3 right=cross(V3{0.f,0.f,1.f},dir);
+            if(length(right)<1e-4f)continue;
+            right=unit(right);
+            const V3 up=cross(dir,right);
+            const auto ts=sample(t_sec);
+            int best_s=-1;float best_cost=1e6f;V3 best_eye{};float best_z=0.f;
+            for(int s=0;s<sides();++s){
+                const V3 eye=head_eye_stage(s,ts,Q{});
+                const V3 rel=eye-pos;
+                const float z=dot(rel,dir);
+                if(z<=25.f)continue;
+                const float hh=z*vtan;
+                if(hh>95.f)continue;
+                const float sx=std::abs(dot(rel,right))/(ref_aspect*(std::max)(1.f,hh));
+                const float sy=std::abs(dot(rel,up))/(std::max)(1.f,hh);
+                const float cost=std::hypot(sx,sy);
+                if(cost<best_cost){best_cost=cost;best_s=s;best_eye=eye;best_z=z;}
+            }
+            if(best_s>=0&&best_cost<1.15f){
+                const float ray_z=pos.z+dir.z*best_z;
+                const float dz=best_eye.z-ray_z;
+                if(dz>=-32.f&&dz<=42.f)samples[best_s].push_back(dz);
+            }
+        }
+        for(int s=0;s<sides();++s){
+            if(samples[s].size()>=6){
+                auto mid=samples[s].begin()+samples[s].size()/2;
+                std::nth_element(samples[s].begin(),mid,samples[s].end());
+                // Leave ~4 cm natural headroom above eye line on level close-ups.
+                camHeightOffset[s]=std::clamp(*mid-4.f,-24.f,28.f);
+            }
+        }
     }
     template<class Frame> void view(const Frame& f,float* out,float verticalTangent=.36397023f)const{
         const auto& w=f.world[0];
@@ -509,7 +670,7 @@ struct Clip {
     // after the view direction is known, so a quick head turn cannot orbit the eye.
     template<class Frame>
     bool pov_anchor(const Frame& f,int side,const V3& local_fwd,const Q& ref_head,const Q& ref_chest,
-                    float eval_time,float* out5)const{
+                    float eval_time,float* out5,bool ownStage=false,int castIndex=-1)const{
         const int id=side?reply:lead;
         const auto& p=parts[side];
         if(id<0||id>=int(std::size(detail_rigs))||p.count!=detail_rigs[id].count)return false;
@@ -522,8 +683,8 @@ struct Clip {
         if(!n)return false;
         const auto t=sample(eval_time);
         const float* a=p.at(t.i);const float* b=p.at(t.j);
-        const auto& origin=f.world[0];
-        const Q stage=origin.rotation*parts[0].basis;
+        const auto& origin=ownStage?f.world[side]:f.world[0];
+        const Q stage=origin.rotation*(ownStage?p.basis:parts[0].basis);
         const Q p_to_stage=unit(stage*inverse(p.basis));
         Q q{},q_chest{};V3 pos{};
         bool have_chest=false;
@@ -546,7 +707,7 @@ struct Clip {
         const V3 chest_fwd=unit(rotate(turn_chest,local_fwd));
         out5[0]=float(origin.x)+pos.x;
         out5[1]=float(origin.y)+pos.y;
-        out5[2]=float(origin.z)+pos.z+height(side);
+        out5[2]=float(origin.z)+pos.z+height(side,castIndex);
         // Blend 62% chest forward + 38% head forward horizontally so fast 90-deg head whips never violently yank yaw.
         V3 g_xy{chest_fwd.x*0.62f+head_fwd.x*0.38f,chest_fwd.y*0.62f+head_fwd.y*0.38f,0.f};
         if(length(g_xy)<1e-4f)g_xy=V3{head_fwd.x,head_fwd.y,0.f};
@@ -556,14 +717,14 @@ struct Clip {
     }
     template<class Frame>
     bool dance_view(const Frame& frame,int side,const V3& forward,const Q& head,const Q& chest,
-                    float time,float* out)const{
+                    float time,float* out,bool ownStage=false,int castIndex=-1)const{
         V3 pos{};
         float pitch=0.f,x=0.f,y=0.f;
         // Symmetric sampling also works on pause and seek without trailing a fast slide.
         for(int i=-4;i<=4;++i){
             const float weight=float(5-std::abs(i))/25.f;
             float p[5];
-            if(!pov_anchor(frame,side,forward,head,chest,time+i/60.f,p))return false;
+            if(!pov_anchor(frame,side,forward,head,chest,time+i/60.f,p,ownStage,castIndex))return false;
             pos=pos+V3{p[0],p[1],p[2]}*weight;
             pitch+=weight*p[3];
             x+=weight*std::cos(p[4]*radians);
@@ -573,31 +734,35 @@ struct Clip {
         out[3]=pitch;out[4]=std::atan2(y,x)/radians;
         return true;
     }
+    // Raw + framing correction split so CameraFollow can smooth only the small
+    // framing offset while keeping the authored VMD trajectory 100% zero-lag!
+    struct FramingDelta { V3 pos{}; float pitch{}, yaw{}; };
+
     // V4 camera output: [x, y, z, pitch, yaw, roll_deg (UE LH), hfov_deg] + exact hard-cut flag.
-    // Includes universal height-adaptive eye framing on close-up shots (never loses shorter girls' faces!).
-    template<class Frame> void view_v4(const Frame& f,float* out7,float aspect,bool& out_cut,const V3* faces=nullptr)const{
+    // Mode 0 (default): Portrait-preserving parallel height match + deadzone safe-box guard.
+    // Mode 1: Legacy angle-centering close-up framing.
+    // Mode 2: Raw authored VMD camera (+ optional manual height/zoom trim).
+    template<class Frame> void view_v4(const Frame& f,float* out7,float aspect,bool& out_cut,
+                                       const V3* faces=nullptr,float eval_time=-1.f,
+                                       FramingDelta* out_delta=nullptr,float* out_raw7=nullptr)const{
         const auto& w=f.world[0];
-        const auto t=sample(f.time);
-        auto v=camera[t.i];
-        const auto& next=camera[t.j];
-        float roll=cam_roll.empty()?0.f:cam_roll[t.i];
-        const float roll_next=cam_roll.empty()?0.f:cam_roll[t.j];
-        out_cut=is_camera_cut(t.i,t.j);
-        if(!out_cut){
-            v.center=v.center*(1-t.a)+next.center*t.a;
-            v.ray=v.ray*(1-t.a)+next.ray*t.a;
-            v.distance+=(next.distance-v.distance)*t.a;
-            v.fov+=(next.fov-v.fov)*t.a;
-            roll=roll+std::remainder(roll_next-roll,360.f)*t.a;
-        }
-        const float vtan=std::tan(.5f*v.fov*radians);
+        const float time_sec=eval_time>=0.f?eval_time:f.time;
+        const auto t=sample(time_sec);
+        V3 piv_s{},dir_s{},pos_s{};float dist_s{},fov{},roll{};
+        eval_camera_raw(time_sec,piv_s,dir_s,pos_s,dist_s,fov,roll,out_cut);
+
+        const float vtan=std::tan(.5f*fov*radians);
         const float raw_hfov=2.f*std::atan(vtan*aspect)/radians;
-        const float hfov=std::clamp(raw_hfov,8.f,120.f);
-        const float dist_base=std::abs(v.distance)*(vtan*aspect/std::tan(.5f*hfov*radians));
+        const float fov_off=std::clamp(camFovOffset.load(),-20.f,45.f);
+        const float hfov=std::clamp(raw_hfov+fov_off,16.f,120.f);
+        const float base_hfov=std::clamp(raw_hfov,8.f,120.f);
+        const float fov_scale=(vtan*aspect/std::tan(.5f*base_hfov*radians));
+        const float zoom=std::clamp(camZoomScale.load(),0.40f,3.00f);
+
         const auto stage=w.rotation*parts[0].basis;
-        V3 dir=rotate(stage,unit(v.ray))*(v.distance>0?-1.f:1.f);
-        const V3 tgt=rotate(stage,v.center);
-        V3 pos=tgt-dir*dist_base;
+        V3 dir=rotate(stage,dir_s);
+        V3 tgt=rotate(stage,piv_s);
+        V3 pos=tgt+rotate(stage,pos_s-piv_s)*(fov_scale*zoom);
 
         // 1) Universal ground-clearance clamp: prevents ANY dance VMD from dipping beneath the floor!
         if(pos.z<18.f){
@@ -606,10 +771,105 @@ struct Clip {
             if(length(redir)>1.f)dir=unit(redir);
         }
 
-        // Aim close-ups at the submitted head pose. Keep the authored lens and camera path.
-        {
-            const V3 e0=faces?faces[0]:head_eye_stage(0,t,stage);
-            const V3 e1=sides()==2?(faces?faces[1]:head_eye_stage(1,t,stage)):e0;
+        const V3 raw_pos=pos;
+        const float raw_pitch=std::clamp(std::atan2(dir.z,std::hypot(dir.x,dir.y))/radians,-89.f,89.f);
+        const float raw_yaw=std::atan2(dir.y,dir.x)/radians;
+        const float raw_roll=std::clamp(std::remainder(-roll,360.f),-180.f,180.f);
+
+        const int mode=std::clamp(camFramingMode.load(),0,2);
+
+        const V3 e0=faces?faces[0]:head_eye_stage(0,t,stage);
+        const V3 e1=sides()==2?(faces?faces[1]:head_eye_stage(1,t,stage)):e0;
+
+        if(mode==0){
+            // Portrait-preserving parallel height match + deadzone safe-box guard.
+            // Keeps authored level perspective and rule-of-thirds composition intact!
+            V3 right=cross(V3{0.f,0.f,1.f},dir);
+            if(length(right)<1e-4f)right={0.f,1.f,0.f};
+            else right=unit(right);
+            const V3 up=cross(dir,right);
+            const V3 es[2]{e0,e1};
+            float zs[2]{},cost[2]{},ws[2]{},best=1e6f,wsum=0.f,zsum=0.f;
+            const float c=std::cos(roll*radians),sn=std::sin(roll*radians);
+            for(int s=0;s<sides();++s){
+                const V3 rel=es[s]-pos;
+                zs[s]=dot(rel,dir);
+                if(zs[s]<=25.f){cost[s]=1e6f;continue;}
+                const float x=dot(rel,right),y=dot(rel,up);
+                const float hh=(std::max)(1.f,zs[s]*vtan);
+                const float scrX=(x*c+y*sn)/(aspect*hh);
+                const float scrY=(y*c-x*sn)/hh;
+                cost[s]=std::hypot(scrX,scrY);
+                best=(std::min)(best,cost[s]);
+            }
+            for(int s=0;s<sides();++s){
+                if(zs[s]<=25.f)continue;
+                const float wz=smooth_weight((zs[s]-25.f)/25.f);
+                // Sharp subject lock so an off-screen partner never pulls a solo close-up.
+                ws[s]=std::exp(-6.f*(cost[s]-best))*wz;
+                wsum+=ws[s];
+                zsum+=ws[s]*zs[s];
+            }
+            if(wsum>0.001f){
+                const float z_avg=zsum/wsum;
+                const float hh_raw=z_avg*vtan;
+                const V3 e_avg=(es[0]*ws[0]+es[1]*ws[1])*(1.f/wsum);
+                const float ray_z_raw=pos.z+dir.z*z_avg;
+                const float above_raw=e_avg.z-ray_z_raw;
+                // Step 1: Parallel Z height compensation (0 deg pitch/yaw distortion!)
+                const float cu_shift=smooth_weight((115.f-hh_raw)/45.f);
+                const float head_gate=smooth_weight((56.f-above_raw)/18.f);
+                const float clip_dz=(ws[0]*camHeightOffset[0]+ws[1]*camHeightOffset[1])/wsum;
+                pos.z=(std::max)(18.f,pos.z+clip_dz*cu_shift*head_gate);
+
+                // Step 2: Deadzone safe-box guard (zero intervention inside comfortable portrait box!)
+                const V3 rel=e_avg-pos;
+                const float zn=dot(rel,dir);
+                if(zn>25.f){
+                    const float hhn=(std::max)(1.f,zn*vtan);
+                    const float xn=dot(rel,right),yn=dot(rel,up);
+                    const float scr_x=(xn*c+yn*sn)/(aspect*hhn);
+                    const float scr_y=(yn*c-xn*sn)/hhn;
+                    const float guard_gate=smooth_weight((92.f-hhn)/30.f)*head_gate*
+                                           smooth_weight((2.15f-std::hypot(scr_x,scr_y))/0.65f);
+                    if(guard_gate>0.001f){
+                        // Excess in rotated screen space beyond safe box [-0.58,+0.58] x [-0.40,+0.56]
+                        const float ex_sx=scr_x>0.58f?(scr_x-0.58f):(scr_x<-0.58f?(scr_x+0.58f):0.f);
+                        const float ex_sy=scr_y>0.56f?(scr_y-0.56f):(scr_y<-0.40f?(scr_y+0.40f):0.f);
+                        if(std::abs(ex_sx)>1e-4f||std::abs(ex_sy)>1e-4f){
+                            const float dx_scr=ex_sx*aspect*hhn;
+                            const float dy_scr=ex_sy*hhn;
+                            // Rotate back from rolled screen axes into camera (right, up) plane
+                            const float dx_cam=dx_scr*c-dy_scr*sn;
+                            const float dy_cam=dx_scr*sn+dy_scr*c;
+                            const float shift_r=std::clamp(dx_cam*guard_gate,-20.f,20.f);
+                            const float shift_u=std::clamp(dy_cam*guard_gate,-26.f,28.f);
+                            pos=pos+right*shift_r+up*shift_u;
+                            pos.z=(std::max)(18.f,pos.z);
+
+                            // Only if extreme telephoto still leaves eye outside outer safe margin,
+                            // add a gentle residual angle rescue (zero effect on normal close-ups!).
+                            const V3 rel2=e_avg-pos;
+                            const float zn2=(std::max)(10.f,dot(rel2,dir));
+                            const float hhn2=(std::max)(1.f,zn2*vtan);
+                            const float x2=dot(rel2,right),y2=dot(rel2,up);
+                            const float sx2=(x2*c+y2*sn)/(aspect*hhn2);
+                            const float sy2=(y2*c-x2*sn)/hhn2;
+                            const float rx_s=sx2>0.66f?(sx2-0.66f):(sx2<-0.66f?(sx2+0.66f):0.f);
+                            const float ry_s=sy2>0.62f?(sy2-0.62f):(sy2<-0.46f?(sy2+0.46f):0.f);
+                            if(std::abs(rx_s)>1e-4f||std::abs(ry_s)>1e-4f){
+                                const float rx_c=rx_s*aspect*c-ry_s*sn;
+                                const float ry_c=rx_s*aspect*sn+ry_s*c;
+                                const float ang_x=std::clamp(std::atan(rx_c*vtan)*guard_gate,-0.24f,0.24f);
+                                const float ang_y=std::clamp(std::atan(ry_c*vtan)*guard_gate,-0.24f,0.24f);
+                                dir=unit(dir+right*std::tan(ang_x)+up*std::tan(ang_y));
+                            }
+                        }
+                    }
+                }
+            }
+        }else if(mode==1){
+            // Legacy strong eye-centering mode (preserved for users who prefer it).
             V3 right=cross(V3{0.f,0.f,1.f},dir);
             if(length(right)<1e-4f)right={0.f,1.f,0.f};
             else right=unit(right);
@@ -621,19 +881,17 @@ struct Clip {
             for(int s=0;s<sides();++s){
                 const V3 rel=es[s]-pos;
                 zs[s]=dot(rel,dir);
-                ax[s]=std::atan2(dot(rel,right),std::max(zs[s],10.f));
-                ay[s]=std::atan2(dot(rel,up),std::max(zs[s],10.f));
+                ax[s]=std::atan2(dot(rel,right),(std::max)(zs[s],10.f));
+                ay[s]=std::atan2(dot(rel,up),(std::max)(zs[s],10.f));
                 const float ang=std::hypot(ax[s],ay[s]);
                 if(zs[s]<=25.f)continue;
-                min_ang=std::min(min_ang,ang);
-                // Measure separation in screen space. A partner outside the shot
-                // should not drag a tight portrait towards the middle of the pair.
+                min_ang=(std::min)(min_ang,ang);
                 const float x=dot(rel,right),y=dot(rel,up);
-                const float halfHeight=std::max(1.f,zs[s]*vtan);
+                const float halfHeight=(std::max)(1.f,zs[s]*vtan);
                 const float screenX=(x*c+y*sn)/(aspect*halfHeight);
                 const float screenY=(y*c-x*sn)/halfHeight;
                 cost[s]=std::hypot(screenX,screenY);
-                best=std::min(best,cost[s]);
+                best=(std::min)(best,cost[s]);
             }
             for(int s=0;s<sides();++s){
                 if(zs[s]<=25.f)continue;
@@ -646,19 +904,16 @@ struct Clip {
             if(wsum>.001f){
                 const float z_avg=zsum/wsum;
                 const float half_h_face=z_avg*vtan;
-                // Strictly bust/face close-ups at actual dancer depth!
                 const float cu=smooth_weight((82.f-half_h_face)/32.f);
-                // Test intent at the selected subject, even when a taller partner is off screen.
                 const float ray_z_at_face=pos.z+dir.z*z_avg;
                 const float above=(ws[0]*e0.z+ws[1]*e1.z)/wsum-ray_z_at_face;
                 const float head_gate=smooth_weight((48.f-above)/16.f);
-                // Fade out smoothly on distant scenic shots where no character is near the lens.
                 const float ang_gate=smooth_weight((0.60f-min_ang)/0.25f);
                 const float amt=cu*head_gate*ang_gate;
                 if(amt>.001f){
                     const float ax_avg=(ws[0]*ax[0]+ws[1]*ax[1])/wsum;
                     const float ay_avg=(ws[0]*ay[0]+ws[1]*ay[1])/wsum;
-                    const float headroom=0.04f*v.fov*radians;
+                    const float headroom=0.04f*fov*radians;
                     const float sx=std::clamp(ax_avg,-0.34f,0.34f)*amt;
                     const float sy=std::clamp(ay_avg-headroom,-0.34f,0.34f)*amt;
                     dir=unit(dir+right*std::tan(sx)+up*std::tan(sy));
@@ -666,27 +921,53 @@ struct Clip {
             }
         }
 
-        if(has_clean_cam&&wideFraming.load()){
-            V3 center{};
-            for(int s=0;s<sides();s++){
-                auto eye=head_eye_stage(s,t,stage);
-                center=center+eye;
-            }
-            center=center*(1.f/sides());
-            float depth=dot(center-pos,dir);
-            float farWeight=smooth_weight((depth*vtan-90.f)/65.f);
-            if(farWeight>0){
-                auto right=unit(cross(V3{0,0,1},dir));
-                float drift=dot(center-pos,right);
-                float margin=depth*vtan*aspect*.08f;
-                pos=pos+right*((drift-std::clamp(drift,-margin,margin))*farWeight);
+        if((has_clean_cam||vmd_cam.valid)&&wideFraming.load()&&mode!=2){
+            const V3 center=sides()==2?((e0+e1)*0.5f):e0;
+            const float depth=dot(center-pos,dir);
+            const float farWeight=smooth_weight((depth*vtan-90.f)/65.f);
+            if(farWeight>0.f){
+                V3 right=cross(V3{0.f,0.f,1.f},dir);
+                if(length(right)>1e-4f){
+                    right=unit(right);
+                    const float drift=dot(center-pos,right);
+                    const float margin=depth*vtan*aspect*.08f;
+                    pos=pos+right*((drift-std::clamp(drift,-margin,margin))*farWeight);
+                }
             }
         }
+
+        // Apply live user manual height & stage-aligned X/Y shift AFTER auto framing so wideFraming never fights user sliders!
+        // Stage space (verified by convert.py): +X is stage front, -Y is screen-right when facing stage.
+        V3 user_shift{};
+        const float off_x=std::clamp(camOffsetX.load(),-300.f,300.f);
+        const float off_y=std::clamp(camOffsetY.load(),-300.f,300.f);
+        const float manual_dz=std::clamp(camHeightTrim.load(),-150.f,200.f);
+        if(std::abs(off_x)>1e-3f||std::abs(off_y)>1e-3f){
+            V3 st_fwd=rotate(stage,V3{1.f,0.f,0.f});st_fwd.z=0.f;
+            st_fwd=length(st_fwd)>1e-4f?unit(st_fwd):V3{1.f,0.f,0.f};
+            V3 scr_right=cross(V3{0.f,0.f,1.f},st_fwd*-1.f);scr_right.z=0.f;
+            scr_right=length(scr_right)>1e-4f?unit(scr_right):V3{0.f,-1.f,0.f};
+            user_shift=scr_right*off_x+st_fwd*off_y;
+        }
+        const V3 adj_raw_pos{raw_pos.x+user_shift.x,raw_pos.y+user_shift.y,(std::max)(18.f,raw_pos.z+manual_dz)};
+        pos={pos.x+user_shift.x,pos.y+user_shift.y,(std::max)(18.f,pos.z+manual_dz)};
+        if(out_raw7){
+            out_raw7[0]=float(w.x)+adj_raw_pos.x;out_raw7[1]=float(w.y)+adj_raw_pos.y;out_raw7[2]=float(w.z)+adj_raw_pos.z;
+            out_raw7[3]=raw_pitch;out_raw7[4]=raw_yaw;out_raw7[5]=raw_roll;out_raw7[6]=hfov;
+        }
+
+        const float final_pitch=std::clamp(std::atan2(dir.z,std::hypot(dir.x,dir.y))/radians,-89.f,89.f);
+        const float final_yaw=std::atan2(dir.y,dir.x)/radians;
+        if(out_delta){
+            out_delta->pos=pos-adj_raw_pos;
+            out_delta->pitch=final_pitch-raw_pitch;
+            out_delta->yaw=std::remainder(final_yaw-raw_yaw,360.f);
+        }
         out7[0]=float(w.x)+pos.x;out7[1]=float(w.y)+pos.y;out7[2]=float(w.z)+pos.z;
-        out7[3]=std::clamp(std::atan2(dir.z,std::hypot(dir.x,dir.y))/radians,-89.f,89.f);
-        out7[4]=std::atan2(dir.y,dir.x)/radians;
+        out7[3]=final_pitch;
+        out7[4]=final_yaw;
         // MMD LH (+Z roll lifts right up) -> UE LH (+roll tilts right down): exact negation!
-        out7[5]=std::clamp(std::remainder(-roll,360.f),-180.f,180.f);
+        out7[5]=raw_roll;
         out7[6]=hfov;
     }
 };
@@ -699,6 +980,77 @@ struct CameraFollow {
     float pov_vel[5]{},fwd_pit{},fwd_yaw{};
     float pov_anim_base{-1.f},pov_render_t{-1.f};
     double pov_anim_wall{};
+    float track_anim_base{-1.f},track_render_t{-1.f};
+    double track_anim_wall{},track_prev_now{};
+    Clip::FramingDelta track_delta{};
+    V3 live_face_delta[2]{};
+    // Phase-locked continuous render clock for track camera: eliminates 60Hz-anim vs 120Hz-render
+    // beat judder while snapping cleanly across true VMD hard cuts and seeks.
+    float track_eval_time(float anim_time,double now,bool paused,bool reset,float tempo,const Clip& clip){
+        const double raw_dt=now-track_prev_now;
+        track_prev_now=now;
+        const float dt=float(raw_dt);
+        if(reset||paused||track_anim_base<0.f||raw_dt<0.||raw_dt>.12||
+           std::abs(anim_time-track_anim_base)>.25f||anim_time<track_anim_base-.05f){
+            track_anim_base=track_render_t=anim_time;
+            track_anim_wall=now;
+            return anim_time;
+        }
+        const float next=track_render_t+dt*tempo;
+        if(anim_time>track_anim_base){
+            track_anim_base=anim_time;
+            track_anim_wall=now;
+        }
+        const float age=float(std::clamp(now-track_anim_wall,0.,.035));
+        const float target_t=track_anim_base+age*tempo;
+        const float error=target_t-next;
+        const float correction=std::clamp(error*(1.f-std::exp(-dt/.065f)),-dt*.25f,dt*.25f);
+        const float limit=(std::min)(clip.duration(),track_anim_base+.035f*tempo);
+        const float candidate=std::clamp(next+correction,track_render_t,limit);
+        // Never drift across a hard cut boundary prematurely before anim_time reaches it.
+        if(clip.is_cut_transition(track_render_t,candidate)&&!clip.is_cut_transition(track_render_t,anim_time)){
+            return track_render_t;
+        }
+        track_render_t=candidate;
+        return track_render_t;
+    }
+    // Smooth live head-pose offset relative to clip FK baseline (gracefully decays to 0 on stale frames,
+    // eliminating instant source-switch twitches on close-ups!).
+    V3 blend_live_face(int side,const V3& clip_eye,const V3* live_eye,double dt,bool cut){
+        if(side<0||side>=2)return clip_eye;
+        const V3 target=live_eye?(*live_eye-clip_eye):V3{};
+        if(cut||dt<=0.||dt>.12){
+            live_face_delta[side]=live_eye?target:V3{};
+        }else{
+            const float a=1.f-std::exp(-float(dt)/.040f);
+            live_face_delta[side]=live_face_delta[side]+(target-live_face_delta[side])*a;
+        }
+        return clip_eye+live_face_delta[side];
+    }
+    // Smooth ONLY the small portrait/wide framing correction delta (45ms), keeping the raw VMD
+    // trajectory 100% zero-lag and eliminating false 100cm/25deg filter7 resets on high-speed whips!
+    void compose_track_v4(float* out7,const float* raw7,const Clip::FramingDelta& delta,
+                          uint64_t session,float eval_time,double now,bool force_cut){
+        const double dt=now-previous;
+        const bool reset=force_cut||generation!=session||mode!=3||dt>.12||dt<0.;
+        const float a=reset?1.f:(1.f-std::exp(-float(dt)/.045f));
+        if(reset){
+            track_delta=delta;
+        }else{
+            track_delta.pos=track_delta.pos+(delta.pos-track_delta.pos)*a;
+            track_delta.pitch+=(delta.pitch-track_delta.pitch)*a;
+            track_delta.yaw=std::remainder(track_delta.yaw+std::remainder(delta.yaw-track_delta.yaw,360.f)*a,360.f);
+        }
+        out7[0]=raw7[0]+track_delta.pos.x;
+        out7[1]=raw7[1]+track_delta.pos.y;
+        out7[2]=raw7[2]+track_delta.pos.z;
+        out7[3]=std::clamp(raw7[3]+track_delta.pitch,-89.f,89.f);
+        out7[4]=std::remainder(raw7[4]+track_delta.yaw,360.f);
+        out7[5]=raw7[5];
+        out7[6]=raw7[6];
+        for(int i=0;i<7;++i)value[i]=out7[i];
+        generation=session;mode=3;previous=now;clock=eval_time;
+    }
     // Advance on the rendering clock between animation publications. Correct phase
     // gradually instead of jumping to the next tick and then nearly standing still.
     float pov_eval_time(float anim_time,double now,bool paused,bool reset,float tempo=1.f){
@@ -761,20 +1113,20 @@ struct CameraFollow {
         }
         generation=session;mode=lens;previous=now;clock=time;
     }
-    // The rendered heading includes the user's look offset. Keep the actual
-    // neck opening behind the eye even when a dancer turns away from that heading.
-    static void place_eye(float* pose,V3 head,V3 neck,float size,float pitch,float yaw,float aspect){
+    // Keep the full dancer in the shadow pass. Clear the posed skull and
+    // neck even when the upper or lower frustum edge swings behind vertical.
+    static void place_eye(float* pose,V3 skull,V3 neck,float size,float pitch,float yaw,float aspect){
         const float fx=std::cos(yaw*radians),fy=std::sin(yaw*radians);
         const float half=std::atan(std::tan(pose[6]*.5f*radians)/std::clamp(aspect,1.25f,2.6f));
-        const float down=std::clamp(half-pitch*radians,.2f,1.97f);
-        const float cot=std::cos(down)/std::sin(down);
+        const float tilt=std::clamp(pitch,-89.f,89.f)*radians;
+        const float edge=std::copysign(std::max(0.f,std::abs(tilt)+half-90.f*radians),tilt);
         const float z=pose[2]+7.5f*size;
         const auto clearance=[&](V3 center,float radius){
-            const float reach=(z-center.z)*std::min(0.f,cot);
-            return (center.x-pose[0])*fx+(center.y-pose[1])*fy+radius*size-reach;
+            const float projected=radius/std::cos(edge)+(center.z-z)*std::tan(edge);
+            return (center.x-pose[0])*fx+(center.y-pose[1])*fy+std::max(radius,projected);
         };
         float distance=9.0f*size;
-        for(float limit:{clearance(head,7.0f),clearance(neck,5.5f)}){
+        for(float limit:{clearance(skull,13.5f),clearance(neck,5.5f*size)}){
             const float gap=std::max(0.f,2.f-std::abs(limit-distance));
             distance=std::max(limit,distance)+gap*gap*.125f;
         }
@@ -843,23 +1195,63 @@ struct CameraFollow {
         generation=session;mode=lens;previous=now;clock=time;
     }
 };
+struct EnsembleMember {
+    std::shared_ptr<const Clip> clip;
+    int clipSide{};
+    int groupIndex{};
+    int groupLead{};
+    int stageSlot{-1};
+    int model{-1};
+    int displayNumber{}; // 1..6 project actor number
+    bool ownStage{};
+};
+struct Ensemble {
+    int count{};
+    int nativeMask{}; // bit k (0..5) = ensemble member k runs Native39 physics
+    float duration{};
+    std::shared_ptr<const Clip> primaryClip;
+    std::array<EnsembleMember,max_cast> members{};
+    int nativeCount()const{
+        int n=0;
+        for(int k=0;k<count&&k<max_cast;++k)if(nativeMask&(1<<k))++n;
+        return n;
+    }
+};
 struct Player {
     std::atomic<std::shared_ptr<const Clip>> active;
+    std::atomic<std::shared_ptr<const Ensemble>> ensemble;
     std::atomic<float> povFov{86};
     std::atomic<bool> recenter{},hideSpectator{true};
     std::atomic<float> time{},seek{-1},tempo{1},volume{.65f},audio_delay{},loop_from{},loop_to{-1};
-    std::atomic<const char*> appliedPhysics[2]{};
-    std::atomic<bool> assistGaze{true},liveFabric{true},loop{},music{true},camera{true},paused{},sound_error{};
+    std::atomic<const char*> appliedPhysics[max_cast]{};
+    std::atomic<bool> assistGaze{true},liveFabric{true},lockBangs{false},loop{},music{true},camera{true},paused{},sound_error{};
+    std::atomic<bool> keepStagePlacement{false};
+    std::atomic<bool> mirror[max_cast]{};
     std::atomic<uint64_t> tick{},generation{};
     float previous{};
-    void start(std::shared_ptr<const Clip> clip){
-        heightTrim[0]=heightTrim[1]=0.f;
+    void start_ensemble(std::shared_ptr<const Ensemble> ens){
+        for(auto& trim:heightTrim)trim=0.f;
         for(auto& route:appliedPhysics)route=nullptr;
         time=0;seek=-1;tick=0;generation=0;paused=false;sound_error=false;recenter=false;
         loop_from=0;loop_to=-1;audio_delay=0;
-        active.store(std::move(clip));
+        auto primary=ens?(ens->primaryClip?ens->primaryClip:ens->members[0].clip):std::shared_ptr<const Clip>{};
+        ensemble.store(std::move(ens));
+        active.store(std::move(primary));
     }
-    void stop(){wuwa_live_session::coordinator.end();active.store(nullptr);tick=0;}
+    void start(std::shared_ptr<const Clip> clip){
+        if(!clip){stop();return;}
+        auto ens=std::make_shared<Ensemble>();
+        ens->count=clip->sides();
+        ens->nativeMask=clip->nativeMask;
+        ens->duration=clip->duration();
+        ens->primaryClip=clip;
+        const bool own=keepStagePlacement.load();
+        for(int s=0;s<ens->count;++s){
+            ens->members[s]={clip,s,0,0,-1,s?clip->reply:clip->lead,s+1,own};
+        }
+        start_ensemble(std::move(ens));
+    }
+    void stop(){wuwa_live_session::coordinator.end();active.store(nullptr);ensemble.store(nullptr);tick=0;}
     bool advance(float clock,float duration,uint64_t now){
         if(wuwa_live_session::coordinator.state()==wuwa_live_session::Phase::Starting){
             previous=clock;tick=0;return true;
@@ -881,7 +1273,6 @@ struct Player {
     }
 };
 inline Player player;
-inline fs::path directory;
 struct PairInfo {int view{-1};bool similar{};};
 struct Entry {
     std::string name;

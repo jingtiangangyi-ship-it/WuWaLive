@@ -70,7 +70,7 @@ if ($LASTEXITCODE -ne 0) {
 $sha = (Get-FileHash -LiteralPath $addonPath).Hash.ToLowerInvariant()
 $size = (Get-Item -LiteralPath $addonPath).Length
 [ordered]@{
-    version = '0.42.0-mmd.47'
+    version = '1.0-4.0-universal'
     addon_sha256 = $sha
     addon_bytes = $size
     host_bin_sha256 = (Get-FileHash -LiteralPath (Join-Path $src 'WuWaLiveHost.bin')).Hash.ToLowerInvariant()

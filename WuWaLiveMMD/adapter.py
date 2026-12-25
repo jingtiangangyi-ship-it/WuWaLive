@@ -5,6 +5,7 @@ from vmd import sample, CENTER, GROOVE
 I=np.array([0.,0.,0.,1.])
 UP=np.array([0.,0.,1.])
 FWD=np.array([1.,0.,0.])
+RIGHT=np.array([0.,1.,0.])
 def dot(a,b):return (a*b).sum(-1,keepdims=True)
 def length(a):return np.linalg.norm(a,axis=-1,keepdims=True)
 def norm(a):return a/np.maximum(length(a),1e-12)
@@ -21,6 +22,41 @@ def arc(a,b):
     v=np.concatenate([np.cross(a,b),1+dot(a,b)],-1)
     if np.any(length(v)<1e-7):raise ValueError('Ambiguous half turn')
     return norm(v)
+def safe_arc(a,b,fallback):
+    a,b=norm(a),norm(b)
+    v=np.concatenate([np.cross(a,b),1+dot(a,b)],-1)
+    lv=length(v)
+    bad=(lv<1e-5)
+    if np.any(bad):
+        fb=fallback-a*dot(fallback,a)
+        fb=np.where(length(fb)<1e-5,np.cross(a,UP),fb)
+        fb=np.where(length(fb)<1e-5,np.cross(a,FWD),fb)
+        fb_q=np.concatenate([norm(fb),np.zeros_like(lv)],-1)
+        return np.where(bad,fb_q,norm(v))
+    return norm(v)
+def soft_clamp(x,lo,hi,margin):
+    # Identity inside [lo+margin, hi-margin]; smooth C1 tanh compression near anatomical limits.
+    lo_i,hi_i=lo+margin,hi-margin
+    hi_excess=np.maximum(0.,x-hi_i)
+    lo_excess=np.maximum(0.,lo_i-x)
+    out=x
+    if margin>1e-6:
+        out=np.where(x>hi_i,hi_i+margin*np.tanh(hi_excess/margin),out)
+        out=np.where(x<lo_i,lo_i-margin*np.tanh(lo_excess/margin),out)
+    else:
+        out=np.clip(x,lo,hi)
+    return out
+def clamp_rot_angle(q,max_rad,margin_rad):
+    # Soft-clamps total quaternion rotation angle (preserving axis, zero discontinuity).
+    q=norm(q)
+    sgn=np.where(q[...,3:4]<0,-1.,1.)
+    q=q*sgn
+    v=q[...,:3]
+    vn=length(v)
+    ang=2*np.arctan2(vn,np.clip(q[...,3:4],0.,1.))
+    clamped=soft_clamp(ang,0.,max_rad,margin_rad)
+    ratio=np.where(vn>1e-7,np.sin(clamped*0.5)/np.maximum(vn,1e-7),1.)
+    return norm(np.concatenate([v*ratio,np.cos(clamped*0.5)],-1))
 def stage(v):
     return v[...,[2,0,1]]*[-1,-1,1]
 
@@ -86,26 +122,30 @@ class Source:
             data[:,3:6]=stage(data[:,3:6])
             if np.min(length(data[:,3:]))<1e-6:raise ValueError(name)
             data[:,3:]=norm(data[:,3:])
-            if name.endswith('捩'):
-                # A brief roll excursion must have a large jump at both ends,
-                # close endpoints and no comparable turn inside the excursion.
+            if name.endswith('捩') or name not in ('全ての親',CENTER,GROOVE):
+                # Repair transient 1-4 frame gimbal/quaternion flip spikes where both ends return to the same pose.
+                is_twist=name.endswith('捩')
                 keys=track[0]
-                quats=norm(np.array([track[1][k][0][3:] for k in keys]))
-                jumps=np.flatnonzero(abs(dot(quats[1:],quats[:-1])).ravel()<.5)
-                consumed=-1
-                for i,j in zip(jumps,jumps[1:]):
-                    if i<=consumed:continue
-                    a,b=keys[i],keys[j+1]
-                    if b-a>5 or j-i>4:continue
-                    left,right=quats[i],quats[j+1]
-                    if abs(left@right)<.995:continue
-                    window=(self.frames>a)&(self.frames<b)
-                    u=((self.frames[window]-a)/(b-a))[:,None]
-                    fixed=norm(left*(1-u)+right*np.sign(left@right)*u)
-                    data[window,3:6]=stage(fixed[:,:3])
-                    data[window,6]=fixed[:,3]
-                    consumed=j
-                    self.repairs.append((name,keys[i+1],keys[j]))
+                if len(keys)>=3:
+                    quats=norm(np.array([track[1][k][0][3:] for k in keys]))
+                    dot_thresh=.5 if is_twist else .35
+                    end_thresh=.995 if is_twist else .96
+                    max_span=5 if is_twist else 4
+                    jumps=np.flatnonzero(abs(dot(quats[1:],quats[:-1])).ravel()<dot_thresh)
+                    consumed=-1
+                    for i,j in zip(jumps,jumps[1:]):
+                        if i<=consumed:continue
+                        a,b=keys[i],keys[j+1]
+                        if b-a>max_span or j-i>4:continue
+                        left,right=quats[i],quats[j+1]
+                        if abs(left@right)<end_thresh:continue
+                        window=(self.frames>a)&(self.frames<b)
+                        u=((self.frames[window]-a)/(b-a))[:,None]
+                        fixed=norm(left*(1-u)+right*np.sign(left@right)*u)
+                        data[window,3:6]=stage(fixed[:,:3])
+                        data[window,6]=fixed[:,3]
+                        consumed=j
+                        self.repairs.append((name,keys[i+1],keys[j]))
             self.values[name]=data
         return self.values[name]
     def q(self,*names):
@@ -151,16 +191,19 @@ def solve(src,rig,origin,horizontal):
     put(4,chest)
     chest=mul(chest,src.q('上半身3'))
     put(5,chest)
-    neck=mul(chest,src.q('首'))
+    neck=mul(chest,clamp_rot_angle(src.q('首'),np.radians(75),np.radians(12)))
     put(6,neck)
-    put(7,mul(neck,src.q('頭')))
+    put(7,mul(neck,clamp_rot_angle(src.q('頭'),np.radians(75),np.radians(12))))
     for h,side in enumerate('左右'):
         j=8+4*h
         lateral=np.array([0.,2*h-1.,0.])
         shoulder=mul(chest,src.q(side+'肩P',side+'肩',side+'肩C'))
         put(j,shoulder)
-        upper=mul(shoulder,src.q(side+'腕',side+'腕捩'))
-        lower=mul(upper,src.q(side+'ひじ',side+'手捩'))
+        # Soft-clamp extreme twist (>110 deg) so forearm/wrist roll never wraps past +-180 deg branch cut.
+        ua_tw=clamp_rot_angle(src.q(side+'腕捩'),np.radians(110),np.radians(15))
+        fa_tw=clamp_rot_angle(src.q(side+'手捩'),np.radians(110),np.radians(15))
+        upper=mul(shoulder,mul(src.q(side+'腕'),ua_tw))
+        lower=mul(upper,mul(src.q(side+'ひじ'),fa_tw))
         hand=mul(lower,src.q(side+'手首'))
         # Estimate the source arm slope from a consistent forearm roll axis.
         roll=src.q(side+'手捩')[:,:3]
@@ -200,12 +243,75 @@ def solve(src,rig,origin,horizontal):
             d=np.clip(length(reach),abs(la-lb)+.001,la+lb-.001)
             ray=norm(reach)
             along=(la*la-lb*lb+d*d)/(2*d)
+            # Anatomically consistent knee pole with frame-to-frame parallel transport:
+            # cross(ray, thigh_right) uses character RIGHT (+Y) for BOTH legs (never asymmetric lateral +-Y),
+            # smoothly sweeping from +FWD (hanging leg) to +UP (high forward kick) with zero 180-deg flips.
             pole=rot(thigh,FWD)
-            bend=norm(pole-ray*dot(pole,ray))
+            proj=pole-ray*dot(pole,ray)
+            proj_len=length(proj)
+            thigh_right=rot(thigh,RIGHT)
+            sagittal=np.cross(ray,thigh_right)
+            sag_len=length(sagittal)
+            fb_pole=rot(hip,FWD)
+            fb_proj=fb_pole-ray*dot(fb_pole,ray)
+            fb_len=length(fb_proj)
+            bend=np.zeros_like(ray)
+            prev=None
+            for t in range(n):
+                rt=ray[t]
+                pl=float(proj_len[t,0])
+                sl=float(sag_len[t,0])
+                if pl>=.25:
+                    cand=proj[t]/pl
+                else:
+                    s_vec=sagittal[t]/max(sl,1e-12) if sl>.15 else (fb_proj[t]/max(float(fb_len[t,0]),1e-12))
+                    if pl>.05:
+                        p_vec=proj[t]/pl
+                        if float(p_vec@s_vec)<0:s_vec=-s_vec
+                        wp=(pl-.05)/.20
+                        wp=wp*wp*(3.-2.*wp)
+                        v=p_vec*wp+s_vec*(1.-wp)
+                        vn=float(np.linalg.norm(v))
+                        cand=v/vn if vn>1e-6 else s_vec
+                    else:
+                        cand=s_vec
+                if prev is not None and bool(on[t,0]) and bool(on[t-1,0]):
+                    pt=prev-rt*float(prev@rt)
+                    ptn=float(np.linalg.norm(pt))
+                    if ptn>1e-6:
+                        pt=pt/ptn
+                        if pl<.35:
+                            if float(cand@pt)<0.:
+                                cand=pt
+                            else:
+                                wt=pl/.35
+                                wt=wt*wt*(3.-2.*wt)
+                                v=cand*wt+pt*(1.-wt)
+                                vn=float(np.linalg.norm(v))
+                                cand=v/vn if vn>1e-6 else pt
+                cand=cand-rt*float(cand@rt)
+                cn=float(np.linalg.norm(cand))
+                if cn<1e-6:
+                    cand=np.cross(rt,RIGHT)
+                    if np.linalg.norm(cand)<1e-6:cand=np.cross(rt,FWD)
+                    cand=cand/np.linalg.norm(cand)
+                else:
+                    cand=cand/cn
+                bend[t]=cand
+                prev=cand if bool(on[t,0]) else None
             knee=ray*along+bend*np.sqrt(np.maximum(0,la*la-along*along))
-            thigh=np.where(on,mul(arc(rot(thigh,a),knee),thigh),thigh)
-            shin=np.where(on,mul(arc(rot(shin,b),ray*d-knee),shin),shin)
-            ankle=np.where(on,mul(src.heading,mul(base[:,3:],control[:,3:])),ankle)
+            thigh=np.where(on,mul(safe_arc(rot(thigh,a),knee,bend),thigh),thigh)
+            shin=np.where(on,mul(safe_arc(rot(shin,b),ray*d-knee,bend),shin),shin)
+            # True MMD 1-bone Toe-IK Aim from shin frame: FootIK drives ankle position + child ToeIK direction,
+            # never blindly copying flipped upside-down FootIK roll onto the ankle!
+            q_ik_w=mul(src.heading,mul(base[:,3:],control[:,3:]))
+            toe_rest=r[j+3]-r[j+2]
+            toe_ik_pos=src.get(side+'つま先IK')[:,:3]*scale
+            target_toe=rot(q_ik_w,toe_rest+toe_ik_pos)
+            shin_base=mul(shin,src.q(side+'足首')) if (side+'足首' in src.bones) else shin
+            neutral_toe=rot(shin_base,toe_rest)
+            ankle_aim=mul(safe_arc(neutral_toe,target_toe,rot(shin_base,lateral)),shin_base)
+            ankle=np.where(on,ankle_aim,ankle)
         put(j,thigh)
         put(j+1,shin)
         put(j+2,ankle)

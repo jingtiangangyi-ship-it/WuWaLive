@@ -71,6 +71,7 @@ float last_cam_time{-1.f};
 int last_pov_side{};
 unsigned view_samples{},view_misses{},view_clears{};
 wuwa_live_dance::CameraFollow dance_follow;
+wuwa_live_dance::StageDirector stage_director;
 float render_aspect=16.f/9.f;
 double camera_seconds(){
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -111,33 +112,104 @@ void update_interaction_view(const WuWaCameraSnapshotV1& snapshot){
     const int side=view.choice.load();
     int applied=0;
     auto& duo=wuwa_live_native_bones::duo_pose;
-    if(fp&&wuwa_live_dance::player.camera.load()&&duo.player.load()){
+    const int dir_mode=wuwa_live_dance::stageDirectorMode.load();
+    if(fp&&(wuwa_live_dance::player.camera.load()||dir_mode!=0)&&duo.player.load()){
         auto clip=wuwa_live_dance::player.active.load();
         wuwa_live_native_bones::choreography::Frame frame{};
         const auto now=GetTickCount64();
         if(clip&&duo.hands.read(frame)&&frame.kind==Duet&&frame.generation==wuwa_live_dance::player.generation.load()&&
            now<=frame.tick+120){
-            if(submit_view_v4){
-                float pose7[7]{};
-                bool is_cut=false;
-                wuwa_live_pose::V3 faces[2]{};
-                bool fresh=true;
-                for(int s=0;s<clip->sides();++s){
-                    wuwa_live_native_bones::DuoPose::CameraFace sample{};
-                    if(!duo.faces[s].read(sample)||sample.generation!=frame.generation||
-                       sample.tick>frame.tick||frame.tick-sample.tick>100||
-                       std::abs(sample.time-frame.time)>.1f||clip->is_cut_transition(sample.time,frame.time)){
-                        fresh=false;break;
+            if(submit_view_v4&&dir_mode!=0){
+                auto& dance=wuwa_live_dance::player;
+                const double now_sec=camera_seconds();
+                const auto ens=dance.ensemble.load();
+                const int castN=std::clamp(ens?ens->count:clip->sides(),1,wuwa_live_dance::max_cast);
+                wuwa_live_native_bones::DuoPose::CastWorlds cw{};
+                const bool hasCw=duo.ensembleWorlds.read(cw)&&cw.generation==frame.generation;
+                const auto stageQ=frame.world[0].rotation*clip->parts[0].basis;
+                wuwa_live_pose::V3 fallbackFront=wuwa_live_pose::rotate(stageQ,wuwa_live_pose::V3{1.f,0.f,0.f});
+                fallbackFront.z=0.f;
+                fallbackFront=wuwa_live_pose::length(fallbackFront)>1e-4f?wuwa_live_pose::unit(fallbackFront):wuwa_live_pose::V3{1.f,0.f,0.f};
+                wuwa_live_pose::V3 fallbackRight=wuwa_live_pose::cross(wuwa_live_pose::V3{0.f,0.f,1.f},fallbackFront);
+                fallbackRight.z=0.f;
+                fallbackRight=wuwa_live_pose::length(fallbackRight)>1e-4f?wuwa_live_pose::unit(fallbackRight):wuwa_live_pose::V3{0.f,1.f,0.f};
+
+                wuwa_live_dance::LiveActorFrame liveActors[wuwa_live_dance::max_cast]{};
+                for(int k=0;k<castN;++k){
+                    wuwa_live_native_bones::DuoPose::LiveBody lb{};
+                    if(duo.liveBodies[k].read(lb)&&lb.generation==frame.generation&&now<=lb.tick+250){
+                        liveActors[k].pelvis=lb.pelvis;
+                        liveActors[k].chest=lb.chest;
+                        liveActors[k].head=lb.head;
+                        liveActors[k].leftHand=lb.leftHand;
+                        liveActors[k].rightHand=lb.rightHand;
+                        liveActors[k].feetZ=lb.feetZ;
+                        liveActors[k].stageFront=lb.stageFront;
+                        liveActors[k].stageRight=lb.stageRight;
+                        liveActors[k].liveFront=lb.liveFront;
+                    }else{
+                        const auto& w=hasCw?cw.world[k]:(k<2?frame.world[k]:frame.world[0]);
+                        const wuwa_live_pose::V3 base{float(w.x),float(w.y),float(w.z)};
+                        liveActors[k].pelvis={base.x,base.y,base.z+88.f};
+                        liveActors[k].chest={base.x,base.y,base.z+120.f};
+                        liveActors[k].head={base.x,base.y,base.z+148.f};
+                        liveActors[k].leftHand={base.x,base.y,base.z+100.f};
+                        liveActors[k].rightHand={base.x,base.y,base.z+100.f};
+                        liveActors[k].feetZ=base.z;
+                        liveActors[k].stageFront=fallbackFront;
+                        liveActors[k].stageRight=fallbackRight;
+                        liveActors[k].liveFront=fallbackFront;
                     }
-                    faces[s]=sample.center;
                 }
-                clip->view_v4(frame,pose7,render_aspect,is_cut,fresh?faces:nullptr);
-                const bool frame_cut=dance_follow.mode!=3||last_cam_gen!=frame.generation||last_cam_time<0.f||
-                    std::abs(frame.time-last_cam_time)>.12f||clip->is_cut_transition(last_cam_time,frame.time);
+                const float musicT=(std::max)(0.f,dance.time.load()-dance.audio_delay.load());
+                const char* pcmPtr=clip->has_music&&!clip->pcm.empty()?clip->pcm.data():nullptr;
+                const size_t pcmLen=pcmPtr?clip->pcm.size():0;
+                float pose7[7]{};
+                bool dirCut=false;
+                float focusDist=220.f;
+                stage_director.evaluate(frame.generation,now_sec,dance.paused.load(),liveActors,castN,render_aspect,
+                    pcmPtr,pcmLen,clip->rate,musicT,pose7,dirCut,focusDist);
+                wuwa_live_dance::opticsLiveFocusDist.store(focusDist);
+                last_cam_gen=frame.generation;
+                const int flags=4|16|32|(dirCut?8:0);
+                view.applied.store(submit_view_v4(frame.generation,snapshot.pawn,1,flags,pose7)?3:0);
+                note_submission(view.applied.load());
+                view_sent=true;return;
+            }
+            stage_director.reset();
+            if(submit_view_v4){
+                auto& dance=wuwa_live_dance::player;
+                const double now_sec=camera_seconds();
+                const double cam_dt=dance_follow.previous>0.?now_sec-dance_follow.previous:0.;
+                const bool session_reset=dance_follow.mode!=3||last_cam_gen!=frame.generation||last_cam_time<0.f;
+                const float render_t=dance_follow.track_eval_time(
+                    frame.time,now_sec,dance.paused.load(),session_reset,dance.tempo.load(),*clip);
+                const bool frame_cut=session_reset||std::abs(render_t-last_cam_time)>.18f||
+                    clip->is_cut_transition(last_cam_time,render_t);
+
+                const auto stage=frame.world[0].rotation*clip->parts[0].basis;
+                const auto ts=clip->sample(render_t);
+                wuwa_live_pose::V3 faces[2]{};
+                for(int s=0;s<clip->sides();++s){
+                    const auto clip_eye=clip->head_eye_stage(s,ts,stage);
+                    wuwa_live_native_bones::DuoPose::CameraFace sample{};
+                    const bool ok=duo.faces[s].read(sample)&&sample.generation==frame.generation&&
+                        sample.tick<=frame.tick&&frame.tick-sample.tick<=100&&
+                        std::abs(sample.time-frame.time)<=.1f&&!clip->is_cut_transition(sample.time,render_t);
+                    faces[s]=dance_follow.blend_live_face(s,clip_eye,ok?&sample.center:nullptr,cam_dt,frame_cut);
+                }
+
+                float pose7[7]{},raw7[7]{};
+                wuwa_live_dance::Clip::FramingDelta delta{};
+                bool is_cut=false;
+                clip->view_v4(frame,pose7,render_aspect,is_cut,faces,render_t,&delta,raw7);
                 (void)is_cut;
-                last_cam_gen=frame.generation;last_cam_time=frame.time;
-                // Smooth cadence jitter on continuous frames (single 14ms filter); snap on exact cut frame!
-                dance_follow.filter7(pose7,frame.generation,3,frame.time,camera_seconds(),frame_cut);
+                last_cam_gen=frame.generation;last_cam_time=render_t;
+                // Smooth ONLY the small framing correction; raw VMD trajectory runs zero-lag on continuous clock!
+                dance_follow.compose_track_v4(pose7,raw7,delta,frame.generation,render_t,now_sec,frame_cut);
+                const wuwa_live_pose::V3 fWorld{float(frame.world[0].x)+faces[0].x,float(frame.world[0].y)+faces[0].y,float(frame.world[0].z)+faces[0].z};
+                const wuwa_live_pose::V3 cPos{pose7[0],pose7[1],pose7[2]};
+                wuwa_live_dance::opticsLiveFocusDist.store(std::clamp(wuwa_live_pose::length(fWorld-cPos),45.f,1500.f));
                 const int flags=4|16|32|(frame_cut?8:0);
                 view.applied.store(submit_view_v4(frame.generation,snapshot.pawn,1,flags,pose7)?3:0);
                 note_submission(view.applied.load());
@@ -158,11 +230,14 @@ void update_interaction_view(const WuWaCameraSnapshotV1& snapshot){
             view_sent=true;return;
         }
     }
-    if(fp&&side>=1&&side<=2&&duo.player.load()&&(side==1||duo.partner.load())){
+    if(fp&&side>=1&&side<=wuwa_live_dance::max_cast&&duo.player.load()&&
+       (side==1||(side==2?duo.partner.load():duo.castMesh[side-1].load()))){
         wuwa_live_native_bones::DuoPose::Eye eye{};
         wuwa_live_native_bones::CrossRigs rigs{};
+        wuwa_live_native_bones::CrossRig extraRig{};
         const auto now=GetTickCount64();
-        if(duo.eyes[side-1].read(eye)&&eye.tick<=now&&now-eye.tick<220&&
+        const bool rigOk=(side<=2)||(duo.castRig[side-1].read(extraRig)&&extraRig.mesh==duo.castMesh[side-1].load());
+        if(rigOk&&duo.eyes[side-1].read(eye)&&eye.tick<=now&&now-eye.tick<220&&
            duo.rigs.read(rigs)&&eye.generation==rigs.generation){
             bool active;
             {
@@ -172,32 +247,52 @@ void update_interaction_view(const WuWaCameraSnapshotV1& snapshot){
             if(active){
                 auto& dance=wuwa_live_dance::player;
                 const bool performing=dance.active.load()&&dance.generation.load()==eye.generation;
-                // The track camera also uses side 1. Require a fresh host confirmation
-                // before a switch to A can hide the actor's head.
-                if(dance_follow.mode==3)(submit_view_v4?submit_view_v4:submit_view)(0,0,0,0,nullptr);
+                // The track camera also uses side 1, and WuWaCamera's InteractionView ABI accepts side 1 or 2.
+                // Clear on subject change so the new performer's head waits for fresh host confirmation.
+                if(dance_follow.mode==3||(last_pov_side!=0&&last_pov_side!=side))
+                    (submit_view_v4?submit_view_v4:submit_view)(0,0,0,0,nullptr);
                 bool pov_cut=dance_follow.mode==3||last_pov_side!=side||last_cam_gen!=eye.generation;
                 last_pov_side=side;last_cam_gen=eye.generation;
+                const int host_choice=(side&1)?1:2;
                 if(submit_view_v4){
                     // Keep dance tracking on the render clock even if one pose read misses.
                     const float pov_hfov=performing?dance.povFov.load():86.f;
                     const double now_sec=camera_seconds();
                     float raw_eye[5]{eye.pose[0],eye.pose[1],eye.pose[2],eye.pose[3],eye.pose[4]};
                     float pov_time=float(now*.001);
-                    const auto& rig=(side==2)?rigs.target:rigs.source;
+                    const auto& rig=(side==1)?rigs.source:(side==2?rigs.target:extraRig);
                     const float size=std::clamp(wuwa_live_native_bones::handhold::arm(rig,1)/55.f,.8f,1.2f);
                     if(performing){
                         if(dance.recenter.exchange(false))pov_cut=true;
                         raw_eye[0]=eye.head.x;raw_eye[1]=eye.head.y;raw_eye[2]=eye.head.z;
                         pov_time=dance.time.load();
-                        auto clip=dance.active.load();
+                        auto ens=dance.ensemble.load();
+                        std::shared_ptr<const wuwa_live_dance::Clip> clip;
+                        int clipSide=side-1;
+                        int groupLead=0;
+                        bool ownStage=dance.keepStagePlacement.load();
+                        if(ens&&side-1<ens->count&&ens->members[side-1].clip){
+                            const auto& mem=ens->members[side-1];
+                            clip=mem.clip;
+                            clipSide=mem.clipSide;
+                            groupLead=mem.groupLead;
+                            ownStage=ownStage||mem.ownStage;
+                        }else if(side<=2){
+                            clip=dance.active.load();
+                        }
                         wuwa_live_native_bones::choreography::Frame dframe{};
                         if(clip&&duo.hands.read(dframe)&&dframe.kind==Duet&&dframe.generation==eye.generation&&now<=dframe.tick+220){
+                            wuwa_live_native_bones::DuoPose::CastWorlds cw{};
+                            if(duo.ensembleWorlds.read(cw)&&cw.generation==dframe.generation){
+                                dframe.world[0]=cw.world[groupLead];
+                                dframe.world[1]=cw.world[side-1];
+                            }
                             pov_cut=pov_cut||dframe.time<last_cam_time||dframe.time-last_cam_time>.15f;
                             last_cam_time=dframe.time;
-                            const float render_t=dance_follow.pov_eval_time(dframe.time,now_sec,dance.paused.load(),pov_cut,dance.tempo.load());
+                            const float render_t=(std::min)(dance_follow.pov_eval_time(dframe.time,now_sec,dance.paused.load(),pov_cut,dance.tempo.load()),clip->duration());
                             pov_time=render_t;
                             const auto forward=wuwa_live_pose::cross(wuwa_live_native_bones::handhold::lateral(rig),wuwa_live_pose::axes[2]);
-                            clip->dance_view(dframe,side-1,forward,rig.reference[7].rotation,rig.reference[5].rotation,render_t,raw_eye);
+                            clip->dance_view(dframe,clipSide,forward,rig.reference[7].rotation,rig.reference[5].rotation,render_t,raw_eye,ownStage,side-1);
                         }
                     }
                     float look_pit=snapshot.valid?snapshot.camera_rot[0]:raw_eye[3];
@@ -206,16 +301,16 @@ void update_interaction_view(const WuWaCameraSnapshotV1& snapshot){
                     const float* world_origin=snapshot.valid?snapshot.character_root:nullptr;
                     if(performing){
                         const float previous_yaw=dance_follow.value[4],previous_pitch=dance_follow.value[3];
-                        dance_follow.filter_pov_smooth(pose7,look_pit,look_yaw,world_origin,eye.generation,side,pov_time,now_sec,pov_cut);
+                        dance_follow.filter_pov_smooth(pose7,look_pit,look_yaw,world_origin,eye.generation,10+side,pov_time,now_sec,pov_cut);
                         const float yaw_offset=pov_cut?0.f:std::clamp(std::remainder(snapshot.camera_rot[1]-previous_yaw,360.f),-80.f,80.f);
-                        const float pitch_offset=pov_cut?0.f:std::clamp(snapshot.camera_rot[0]-previous_pitch,-60.f,60.f);
-                        dance_follow.place_eye(pose7,eye.head,eye.neck,size,pose7[3]+pitch_offset,pose7[4]+yaw_offset,render_aspect);
+                        const float pitch_offset=pov_cut?0.f:std::clamp(std::remainder(snapshot.camera_rot[0]-previous_pitch,360.f),-60.f,60.f);
+                        dance_follow.place_eye(pose7,eye.skull,eye.neck,size,pose7[3]+pitch_offset,pose7[4]+yaw_offset,render_aspect);
                         const int flags=1|4|16|32|(pov_cut?8:0); // kFlagHeadFollow|kFlagRenderSpace|kFlagDirect|kFlagWideDistance|optional kFlagCut
-                        applied=submit_view_v4(eye.generation,snapshot.pawn,side,flags,pose7);
+                        applied=submit_view_v4(eye.generation,snapshot.pawn,host_choice,flags,pose7)?side:0;
                     }else{
                         // Non-dance interactions use camera-side interpolation.
                         // let WuWaCamera's native 180Hz kFlagComfort smoothly interpolate without kFlagDirect staircase jitter!
-                        dance_follow.filter_pov_smooth(pose7,look_pit,look_yaw,world_origin,eye.generation,side,pov_time,now_sec,pov_cut);
+                        dance_follow.filter_pov_smooth(pose7,look_pit,look_yaw,world_origin,eye.generation,10+side,pov_time,now_sec,pov_cut);
                         pose7[0]=raw_eye[0];pose7[1]=raw_eye[1];pose7[2]=raw_eye[2];
                         pose7[3]=raw_eye[3];pose7[4]=raw_eye[4];
                         const float extra_fwd=(std::min)(pov_neck_arc_extra_fwd(look_pit,pov_hfov,render_aspect),4.5f);
@@ -223,11 +318,11 @@ void update_interaction_view(const WuWaCameraSnapshotV1& snapshot){
                         pose7[0]+=std::cos(yrad)*extra_fwd;
                         pose7[1]+=std::sin(yrad)*extra_fwd;
                         const int flags=1|2|4|32|(pov_cut?8:0); // kFlagHeadFollow|kFlagComfort|kFlagRenderSpace|kFlagWideDistance|optional kFlagCut
-                        applied=submit_view_v4(eye.generation,snapshot.pawn,side,flags,pose7);
+                        applied=submit_view_v4(eye.generation,snapshot.pawn,host_choice,flags,pose7)?side:0;
                     }
                 }else{
                     (void)performing;
-                    applied=submit_view(eye.generation,snapshot.pawn,side,7,eye.pose);
+                    applied=submit_view(eye.generation,snapshot.pawn,host_choice,7,eye.pose)?side:0;
                 }
                 view.generation.store(eye.generation);
                 if(applied)view.confirmed.store(now);
@@ -238,10 +333,22 @@ void update_interaction_view(const WuWaCameraSnapshotV1& snapshot){
             }
         }
     }
+    stage_director.reset();
+    if(snapshot.valid){
+        // Keep Auto-Focus DOF accurate in Free Camera & Studio photoshoots using real live head landmarks!
+        wuwa_live_pose::V3 focusTarget{snapshot.character_root[0],snapshot.character_root[1],snapshot.character_root[2]+145.f};
+        wuwa_live_native_bones::DuoPose::LiveBody lb0{};
+        wuwa_live_native_bones::DuoPose::Eye eye0{};
+        const auto nowTick=GetTickCount64();
+        if(duo.liveBodies[0].read(lb0)&&nowTick<=lb0.tick+300)focusTarget=lb0.head;
+        else if(duo.eyes[0].read(eye0)&&nowTick<=eye0.tick+300)focusTarget=eye0.head;
+        const wuwa_live_pose::V3 camP{snapshot.camera_pos[0],snapshot.camera_pos[1],snapshot.camera_pos[2]};
+        wuwa_live_dance::opticsLiveFocusDist.store(std::clamp(wuwa_live_pose::length(focusTarget-camP),45.f,1500.f));
+    }
     if(view_sent&&(submit_view||submit_view_v4)){
         // A concurrent pose publication may miss one read. The host expires a view at 120 ms.
         if(!waiting&&snapshot.valid&&!snapshot.idle_cinema_active&&snapshot.pawn&&duo.player.load()&&
-            (side||(wuwa_live_dance::player.camera.load()&&wuwa_live_dance::player.active.load()))&&
+            (side||((wuwa_live_dance::player.camera.load()||dir_mode!=0)&&wuwa_live_dance::player.active.load()))&&
             GetTickCount64()-last_submission<150)return;
         (submit_view_v4?submit_view_v4:submit_view)(0,0,0,0,nullptr);++view_clears;
     }
@@ -351,6 +458,7 @@ void try_fuse_wuwa_camera() noexcept {
 
 void poll_fused_camera_snapshot() noexcept {
     bool open=wuwa_live_f11::visible()||wuwa_live_f11::standalone_visible();
+    wuwa_live_state::bus.live_canvas_visible.store(open);
     {
         std::scoped_lock lock(fusion_mutex);
         WuWaCameraSnapshotV1 snapshot{};
@@ -471,7 +579,7 @@ DWORD WINAPI worker_proc(LPVOID) {
         static uint64_t nextClothReport{};
         if(now>=nextClothReport){
             nextClothReport=now+3000;
-            for(int side=0;side<2;++side){
+            for(int side=0;side<wuwa_live_dance::max_cast;++side){
                 char row[512];
                 if(wuwa_live_native_bones::duo_pose.cloth[side].report(side,row))
                     wuwa_live_bridge::bridge.log_lifecycle(row);
@@ -725,7 +833,7 @@ void on_reshade_overlay(reshade::api::effect_runtime* runtime) {
             last_view_frame=GetTickCount64();
             const auto size=ImGui::GetIO().DisplaySize;
             if(size.y>0&&size.x>0)render_aspect=size.x/size.y;
-            if(view_sent||wuwa_live_native_bones::duo_pose.player.load()){
+            if(view_sent||wuwa_live_native_bones::duo_pose.player.load()||wuwa_live_dance::opticsDofEnabled.load()){
                 WuWaCameraSnapshotV1 snapshot{};
                 snapshot.size=sizeof(snapshot);
                 fused_host->get_camera_snapshot(&snapshot);
@@ -735,11 +843,16 @@ void on_reshade_overlay(reshade::api::effect_runtime* runtime) {
     }
     draw_stage_guide();
     const auto cinema=wuwa_live_state::bus.read_camera();
-    if(cinema.letterbox>0||cinema.idle_cinema_cut_fade>0){
+    const int stageLb=wuwa_live_dance::opticsLetterbox.load();
+    const float stageFade=wuwa_live_dance::stageCutFade.load();
+    const float activeLb=cinema.letterbox>0?cinema.letterbox:(stageLb>0?1.f:0.f);
+    const float lbAspect=(cinema.letterbox>0||stageLb==1)?2.05f:2.39f;
+    const float activeFade=(std::max)(cinema.idle_cinema_cut_fade,stageFade);
+    if(activeLb>0||activeFade>0){
         const auto size=ImGui::GetIO().DisplaySize;auto* draw=ImGui::GetForegroundDrawList();
-        const float bar=(std::max)(0.f,(size.y-size.x/2.05f)*.5f)*std::clamp(cinema.letterbox,0.f,1.f);
+        const float bar=(std::max)(0.f,(size.y-size.x/lbAspect)*.5f)*std::clamp(activeLb,0.f,1.f);
         if(bar>0){draw->AddRectFilled(ImVec2(0,0),ImVec2(size.x,bar),IM_COL32(0,0,0,255));draw->AddRectFilled(ImVec2(0,size.y-bar),size,IM_COL32(0,0,0,255));}
-        if(cinema.idle_cinema_cut_fade>0)draw->AddRectFilled(ImVec2(0,0),size,IM_COL32(0,0,0,static_cast<int>(std::clamp(cinema.idle_cinema_cut_fade,0.f,1.f)*255)));
+        if(activeFade>0)draw->AddRectFilled(ImVec2(0,0),size,IM_COL32(0,0,0,static_cast<int>(std::clamp(activeFade,0.f,1.f)*255)));
     }
 
     auto& panel = wuwa_live_panel::controller;
@@ -751,8 +864,14 @@ void on_reshade_overlay(reshade::api::effect_runtime* runtime) {
     const bool library_overlay = panel.draw_library_overlays(texture, escape);
     if (library_overlay) capture_overlay_input(runtime);
     if (fused) {
-        // Native F11 owns its window/input. ReShade capture flags here also
-        // capture Camera's module controls and close hotkey.
+        // Camera polls only the primary button. Route the other gestures to Live.
+        if(wuwa_live_f11::visible()){
+            uint32_t x{},y{};int16_t wheel{};
+            runtime->get_mouse_cursor_position(&x,&y,&wheel);
+            // ReShade input.cpp maps button 0=VK_LBUTTON, 1=VK_RBUTTON, 2=VK_MBUTTON (header doc had 1/2 swapped).
+            const bool right=runtime->is_mouse_button_down(1)||runtime->is_key_down(VK_RBUTTON)||(GetAsyncKeyState(VK_RBUTTON)&0x8000);
+            wuwa_live_f11::forward_pointer(static_cast<HWND>(runtime->get_hwnd()),right,wheel);
+        }
         panel.set_standalone_open(false);
         wuwa_live_f11::standalone_sync(nullptr, false, 0, nullptr);
         return;

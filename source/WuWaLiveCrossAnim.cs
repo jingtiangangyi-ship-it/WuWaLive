@@ -397,7 +397,8 @@ namespace WuWaLive
                 if (api.ForcesFlight(asset)) return "ROOT_MOTION_FORCE_FLY";
                 return null;
             }
-            string notify = FindUnsafeNotify(asset);
+            // Proxy and Studio actors always enforce KuroSkipAnimNotifies=true; allow harmless camera shake notifies.
+            string notify = FindUnsafeNotify(asset, true);
             if (notify != null) return "UNSAFE_ANIM_NOTIFY: " + notify;
             if (sequence) return null;
             object tracks = api.SlotTracks(asset);
@@ -421,7 +422,7 @@ namespace WuWaLive
                         return "CROSS_INVALID_MONTAGE_SEGMENT";
                     if (!SameObject(api.AssetSkeleton(clip), skeleton) && !IsSharedTransition(clip, slot, skeletonPath))
                         return "CROSS_SEGMENT_SKELETON_MISMATCH";
-                    notify = FindUnsafeNotify(clip);
+                    notify = FindUnsafeNotify(clip, true);
                     if (notify != null) return "UNSAFE_ANIM_NOTIFY: " + notify;
                 }
             }

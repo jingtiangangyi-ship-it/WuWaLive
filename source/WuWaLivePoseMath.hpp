@@ -268,6 +268,7 @@ inline bool fabric_supported(int model){
     return model>=0&&model<int(std::size(detail_rigs))&&fabric_ranges[model]<fabric_ranges[model+1];
 }
 struct FabricMotion {
+    Q hairFollow{};
     int session{},model{-1};
     uint64_t tick{};
     V3 contact[512]{},drape[512]{},drapeSpeed[512]{};
@@ -359,6 +360,23 @@ inline void hair_contact(Transform* local,const Transform* world,int model,const
         const auto axis=world[joint[spec.end]].position-start;
         body[i]={start,axis,1.f/std::max(.001f,dot(axis,axis)),spec.radius*size};
     }
+    // Reconstruct the submitted skirt pose before solving the outer hair layer.
+    // The original world array is the uncorrected animation.
+    static thread_local V3 layer[512];
+    if(model==76){
+        for(int strip=panel_ranges[model];strip<panel_ranges[model+1];++strip){
+            const auto& panel=skirt_panels[strip];
+            int chain[512],count=0;
+            for(int k=panel.tip;k!=panel.hinge;k=parents[k])chain[count++]=k;
+            layer[panel.hinge]=world[panel.hinge].position;
+            Q basis=world[parents[panel.hinge]].rotation;
+            while(count){
+                const int k=chain[--count],p=parents[k];
+                basis=basis*local[p].rotation;
+                layer[k]=layer[p]+rotate(basis,product(world[p].scale,local[k].position));
+            }
+        }
+    }
     // Walk in skeleton order, so forks inherit the corrected parent transform.
     static thread_local V3 center[512];
     static thread_local Q orientation[512];
@@ -397,6 +415,28 @@ inline void hair_contact(Transform* local,const Transform* world,int model,const
                 const auto direction=biased*(1.f/std::max(.6f,length(biased)));
                 correction=correction+cross(edge,direction)*(influence*depth/std::max(6.f,squared*t));
                 weight+=influence;
+            }
+        }
+        if(model==76 && dot(link.back,link.back)>.25f){
+            const auto tip=center[r]+edge;
+            const float spacing=size*.21f;
+            for(int strip=panel_ranges[model];strip<panel_ranges[model+1];++strip){
+                const auto& panel=skirt_panels[strip];
+                if(panel.knee<0)continue;
+                for(int k=panel.tip;k!=panel.hinge;k=parents[k]){
+                    const auto start=layer[parents[k]];
+                    const auto span=layer[k]-start;
+                    const auto offset=tip-start;
+                    const auto normal=offset-span*std::clamp(dot(offset,span)/std::max(.001f,dot(span,span)),0.f,1.f);
+                    const float distance=length(normal);
+                    if(distance>=spacing)continue;
+                    const auto radial=normal*(1.f/std::max(.5f,distance));
+                    const auto direction=unit(radial+back*(1.2f-dot(radial,back)));
+                    const float depth=spacing-distance;
+                    const float influence=smooth_weight(depth/1.5f);
+                    correction=correction+cross(edge,direction)*(influence*depth/std::max(6.f,squared));
+                    weight+=influence;
+                }
             }
         }
         correction=correction*(1.f/std::max(1.f,weight));
@@ -441,6 +481,18 @@ inline void simulate_fabric(Transform* local,int model,FabricMotion* history=nul
     const int steps=reset?0:int(std::ceil(elapsed*120.f));
     const float dt=steps?elapsed/steps:0.f;
     const float invDt2=dt>0?1.f/(dt*dt):0.f;
+    // Give long hair a slower return than the pinned roots or garment panels.
+    bool hair[512]{};
+    Q hairLag{};
+    if(model==76){
+        const Q head=world[detail_rigs[model].mapped[5]].rotation;
+        state.hairFollow=reset?head:slerp(state.hairFollow,head,1.f-std::exp(-elapsed*7.f));
+        hairLag=unit(state.hairFollow*inverse(head));
+        const float angle=2.f*std::acos(std::clamp(std::abs(hairLag.w),0.f,1.f));
+        if(angle>.46f)hairLag=slerp(Q{},hairLag,.46f/angle);
+        for(int i=hair_ranges[model];i<hair_ranges[model+1];++i)
+            hair[hair_links[i].tip]=true;
+    }
     for(int i=first;i<end;++i){
         const auto& n=fabric_nodes[i];
         const int k=n.tip;
@@ -478,7 +530,7 @@ inline void simulate_fabric(Transform* local,int model,FabricMotion* history=nul
             const auto speed=travel*(1.f/elapsed);
             const auto impulse=state.transport[k]-speed;
             const float magnitude=length(impulse);
-            state.velocity[k]=state.velocity[k]+impulse*(gain*.13f*std::min(1.f,260.f/std::max(magnitude,1.f)));
+            state.velocity[k]=state.velocity[k]+impulse*(gain*(model>=74?.82f:.13f)*std::min(1.f,260.f/std::max(magnitude,1.f)));
             state.transport[k]=speed;
         }
         if(!n.mobile){
@@ -489,11 +541,11 @@ inline void simulate_fabric(Transform* local,int model,FabricMotion* history=nul
         }
         p.rest=length(world[k].position-world[n.pivot].position);
         if(n.neighbor>=0)p.width=length(target[k]-target[n.neighbor]);
-        const float compliance=.00032f;
+        const float compliance=hair[k]?.0048f*(1.f+smooth_weight(n.depth/42.f)):(model>=74?.0048f:.00032f);
         p.alpha=invDt2*compliance*std::clamp(n.depth/9.f,.25f,6.f);
         state.reference[k]=target[k];
     }
-    const float drag=std::exp(-dt*18.f);
+    const float drag=std::exp(-dt*(model>=74?6.f:18.f));
     for(int step=0;step<steps;++step){
         for(int i=first;i<end;++i){
             const auto& n=fabric_nodes[i];
@@ -526,6 +578,11 @@ inline void simulate_fabric(Transform* local,int model,FabricMotion* history=nul
             const int k=fabric_nodes[i].tip;
             const auto& p=points[k];
             state.offset[k]=position[k]-p.reference;
+            if(model>=74){
+                const float limit=std::min(12.f,.32f*fabric_nodes[i].depth);
+                const float magnitude=length(state.offset[k]);
+                if(magnitude>limit)state.offset[k]=state.offset[k]*(limit/magnitude);
+            }
             state.velocity[k]=(state.offset[k]-p.start)*(1.f/dt);
         }
     }
@@ -540,7 +597,17 @@ inline void simulate_fabric(Transform* local,int model,FabricMotion* history=nul
         const auto axis=cross(a,b);
         // Very short links turn tiny solver residuals into visible jitter.
         const float softness=std::max(.25f,5.f/std::max(1.f,points[k].rest));
-        const auto delta=unit(Q{axis.x,axis.y,axis.z,1.f+dot(a,b)+softness})*points[k].bend;
+        auto delta=unit(Q{axis.x,axis.y,axis.z,1.f+dot(a,b)+softness})*points[k].bend;
+        if(model>=74){
+            const float angle=2.f*std::acos(std::clamp(std::abs(delta.w),0.f,1.f));
+            if(angle>.46f)delta=slerp(Q{},delta,.46f/angle);
+        }
+        // Counter-rotate progressively along a strand. The parent swing is
+        // removed below so this delay does not accumulate once per joint.
+        if(hair[k]){
+            const float weight=smooth_weight(n.depth/34.f);
+            delta=unit(slerp(Q{},hairLag,weight)*delta);
+        }
         const auto parent=n.mobile?swing[r]:Q{};
         swing[k]=delta;
         if(!n.mobile){position[r]=world[r].position;swing[r]={};}
@@ -574,7 +641,9 @@ inline void simulate_fabric(Transform* local,int model,FabricMotion* history=nul
             const auto sample=base+edge*.64f;
             const float distance=dot(sample,forward);
             const float lateral=std::abs(dot(sample,axis));
-            const float overlap=smooth_weight((1.95f-lateral/radius)/.8f)*
+            // The centre back strip spans both legs. Include its shared edge in the support area.
+            const float halfWidth=model==76 ? .55f : 0.f;
+            const float overlap=smooth_weight((1.95f+halfWidth-lateral/radius)/.8f)*
                 smooth_weight((distance/radius+skirt_fit[model].aperture)/(.47f-.15f*smooth_weight(panel.reach-1.f)))*smooth_weight((span-distance+radius)/radius);
             if(overlap<=0)continue;
             const float height=dot(edge,down),width=dot(edge,forward);

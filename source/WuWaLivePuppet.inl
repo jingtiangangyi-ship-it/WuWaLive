@@ -122,7 +122,7 @@
         auto main=std::find(rig.mapped.begin(),rig.mapped.end(),hit);
         int k=rig.start;
         while(k<rig.end&&details[k].index!=hit)++k;
-        auto name=hit<2?(hit?"Bip001":"Root"):main!=rig.mapped.end()?names[main-rig.mapped.begin()].data():details[k].name;
+        auto name=hit<2?(hit?"Bip001":"Root"):main!=rig.mapped.end()?names[main-rig.mapped.begin()].data():k<rig.end?details[k].name:(zh?"辅助骨骼":"Aux bone");
         ImGui::SetTooltip("#%d  %s  ·  %s %d",hit,name,zh?"父骨":"Parent",v.bones[hit].parent);
         if(hit<2||!ImGui::IsItemClicked(0))return;
         if(main!=rig.mapped.end()){
@@ -130,7 +130,7 @@
             detail_group_=detail_pick_=-1;
             bone_part_=j<22?0:j<37?1:2;
             bone_selected_[bone_part_]=j;
-        }else{
+        }else if(k<rig.end){
             detail_group_=details[k].group;
             detail_list_.clear();
             for(int n=rig.start;n<rig.end;++n)if(details[n].group==detail_group_)detail_list_.push_back(n);

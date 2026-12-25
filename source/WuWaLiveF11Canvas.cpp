@@ -36,16 +36,26 @@ struct State {
     wuwa_live_embedded::Renderer* renderer{};
     std::atomic<bool> stopping{true};
     bool seen{}, shown{}, dirty{}, added_clip{}, sizing{}, host_click{};
+    bool primary_sample{}, pointer_captured{}, button_down[3]{}, cursor_inside{}, input_forward_logged{};
+    int last_cursor_x{-2147483647}, last_cursor_y{-2147483647};
+    int last_raw_screen_x{-2147483647}, last_raw_screen_y{-2147483647};
+    std::atomic<bool> left_held{false}, right_held{false}, middle_held{false};
+    std::atomic<uint64_t> left_press_seq{0};
+    std::atomic<ULONGLONG> last_raw_wheel_ms{0};
     std::atomic<bool> failed{false};
     Failure failure{};
     int width{}, height{}, frame_width{}, frame_height{};
-    int live_width{},live_height{},editorSize{};
+    int live_width{},live_height{};
+    std::atomic<int> editorSize{};
     RECT native_bounds{};
     float scale=1.f;
     std::uint32_t language{};
     ULONGLONG last_draw{};
     unsigned settling{};
 } state;
+std::atomic<bool> forwarded_right{false};
+std::atomic<bool> right_click_logged{false};
+bool key_right_sample{false};
 
 struct StandaloneState {
     HANDLE thread{};
@@ -53,6 +63,7 @@ struct StandaloneState {
     std::atomic<bool> desired_open{false}, shown{false}, close_requested{false}, failed{false};
     std::atomic<bool> photo_mode{false}, photo_close_requested{false}, wants_text{false};
     std::atomic<bool> input_active{false};
+    std::atomic<ULONGLONG> last_raw_wheel_ms{0};
     std::atomic<std::uint32_t> language{0};
     std::mutex config_mutex, input_mutex;
     std::array<char, 32> hotkey_hint{"Esc / F10"};
@@ -75,12 +86,144 @@ void fail(const char* code, const char* detail) {
     state.failed.store(true, std::memory_order_release);
     report(state.failure.data());
 }
+void set_button_held(int button, bool down) noexcept {
+    state.button_down[button] = down;
+    if (button == 0) state.left_held.store(down, std::memory_order_release);
+    else if (button == 1) state.right_held.store(down, std::memory_order_release);
+    else if (button == 2) state.middle_held.store(down, std::memory_order_release);
+}
+void release_pointer_buttons() {
+    state.pointer_captured = false;
+    state.cursor_inside = false;
+    state.last_cursor_x = state.last_cursor_y = -2147483647;
+    state.last_raw_screen_x = state.last_raw_screen_y = -2147483647;
+    std::scoped_lock rlock(state.renderer_mutex);
+    for (int button = 0; button < 3; ++button) {
+        if (state.button_down[button] && state.renderer)
+            wuwa_live_embedded::mouse_button(state.renderer, button, false);
+        set_button_held(button, false);
+    }
+}
 void release_focus(bool closing=false) {
     state.input_active = false;
+    state.pointer_captured = false;
+    state.cursor_inside = false;
+    forwarded_right.store(false, std::memory_order_release);
+    key_right_sample = false;
+    state.last_cursor_x = state.last_cursor_y = -2147483647;
+    state.last_raw_screen_x = state.last_raw_screen_y = -2147483647;
     { std::scoped_lock lock(state.input_mutex); state.input_queue.clear(); }
     std::scoped_lock rlock(state.renderer_mutex);
+    for (int button = 0; button < 3; ++button) {
+        if (state.button_down[button] && state.renderer)
+            wuwa_live_embedded::mouse_button(state.renderer, button, false);
+        set_button_held(button, false);
+    }
     if (state.renderer) wuwa_live_embedded::focus(state.renderer, false);
     if(closing)wuwa_live_embedded::close_preview(state.renderer);
+}
+bool real_cursor_pos(POINT& out) noexcept {
+    // WuWaCamera 1.2 hooks GetCursorPos while F11 is open; GetCursorInfo reads the real pointer.
+    CURSORINFO info{sizeof(info)};
+    if (!GetCursorInfo(&info)) return false;
+    out = info.ptScreenPos;
+    return true;
+}
+void apply_mouse_move(int cx, int cy) {
+    if (!state.canvas || state.scale <= 0.f) return;
+    RECT client{};
+    if (GetClientRect(state.canvas, &client))
+        state.cursor_inside = PtInRect(&client, POINT{cx, cy}) != FALSE;
+    if (cx == state.last_cursor_x && cy == state.last_cursor_y) return;
+    state.last_cursor_x = cx;
+    state.last_cursor_y = cy;
+    {
+        std::scoped_lock rlock(state.renderer_mutex);
+        if (!state.renderer) return;
+        wuwa_live_embedded::mouse_move(state.renderer, cx / state.scale, cy / state.scale);
+    }
+    state.dirty = true;
+}
+void apply_button_locked(int button, bool down, int cx, int cy, bool from_parent_forward) {
+    if (button < 0 || button > 2 || state.scale <= 0.f) return;
+    if (state.canvas) {
+        RECT client{};
+        if (GetClientRect(state.canvas, &client))
+            state.cursor_inside = PtInRect(&client, POINT{cx, cy}) != FALSE;
+    }
+    state.last_cursor_x = cx;
+    state.last_cursor_y = cy;
+    if (down == state.button_down[button]) return;
+    set_button_held(button, down);
+    if (button == 0 && down)
+        state.left_press_seq.fetch_add(1, std::memory_order_acq_rel);
+    if (button == 1 && down && !right_click_logged.exchange(true, std::memory_order_acq_rel))
+        report("WuWaLive: F11_CANVAS_RIGHT_CLICK");
+    if (from_parent_forward && !state.input_forward_logged) {
+        state.input_forward_logged = true;
+        report("WuWaLive: F11_CANVAS_INPUT_FORWARDED");
+    }
+    if (down) state.input_active = true;
+    {
+        if (!state.renderer) return;
+        if (down) wuwa_live_embedded::focus(state.renderer, true);
+        wuwa_live_embedded::mouse_move(state.renderer, cx / state.scale, cy / state.scale);
+        wuwa_live_embedded::mouse_button(state.renderer, button, down);
+    }
+    state.dirty = true;
+}
+void apply_mouse_button(int button,bool down,int cx,int cy,bool from_parent_forward) {
+    std::scoped_lock lock(state.renderer_mutex);
+    apply_button_locked(button,down,cx,cy,from_parent_forward);
+}
+void poll_hover_cursor() {
+    if (!state.shown || state.stopping || GetForegroundWindow() != state.owner) return;
+    const HWND canvas = state.canvas.load();
+    if (!canvas || !IsWindowVisible(canvas)) return;
+    POINT screen{};
+    if (!real_cursor_pos(screen)) return;
+    // Camera normally forwards the primary button. A resized editor also
+    // samples its own client rectangle, including presses without mouse travel.
+    const bool primary=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0;
+    const bool changed=primary!=state.primary_sample;
+    state.primary_sample=primary;
+    if(state.editorSize.load() && changed && primary!=state.left_held.load()){
+        POINT pt=screen;
+        RECT rect{};
+        if(ScreenToClient(canvas,&pt) && GetClientRect(canvas,&rect) && (!primary || PtInRect(&rect,pt))){
+            state.pointer_captured=primary;
+            apply_mouse_button(0,primary,pt.x,pt.y,false);
+        }
+    }
+    const bool rkey=(GetKeyState(VK_RBUTTON)&0x8000)!=0;
+    const bool rchanged=rkey!=key_right_sample;
+    key_right_sample=rkey;
+    if(rchanged && rkey!=state.right_held.load(std::memory_order_acquire)){
+        POINT pt=screen;
+        RECT rect{};
+        if(ScreenToClient(canvas,&pt) && GetClientRect(canvas,&rect) && (!rkey || PtInRect(&rect,pt))){
+            apply_mouse_button(1,rkey,pt.x,pt.y,false);
+        }
+    }
+    if (screen.x == state.last_raw_screen_x && screen.y == state.last_raw_screen_y) return;
+    const bool had_sample = state.last_raw_screen_x != -2147483647;
+    state.last_raw_screen_x = screen.x;
+    state.last_raw_screen_y = screen.y;
+    if (!had_sample) return;
+    POINT client_pt = screen;
+    RECT client{};
+    if (!ScreenToClient(canvas, &client_pt) || !GetClientRect(canvas, &client)) return;
+    if (PtInRect(&client, client_pt) || state.pointer_captured || state.right_held || state.middle_held) {
+        apply_mouse_move(client_pt.x, client_pt.y);
+    } else if (state.cursor_inside) {
+        state.cursor_inside = false;
+        state.last_cursor_x = state.last_cursor_y = -2147483647;
+        {
+            std::scoped_lock rlock(state.renderer_mutex);
+            if (state.renderer) wuwa_live_embedded::mouse_move(state.renderer, -FLT_MAX, -FLT_MAX);
+        }
+        state.dirty = true;
+    }
 }
 void sync_ime() {
     if (!state.input_active || GetForegroundWindow() != state.owner) return;
@@ -103,7 +246,7 @@ void sync_ime() {
         ImmReleaseContext(state.owner, context);
     }
 }
-void drain_input() {
+void drain_input_locked() {
     std::deque<MSG> events;
     { std::scoped_lock lock(state.input_mutex); events.swap(state.input_queue); }
     for (const auto& event : events) {
@@ -111,21 +254,105 @@ void drain_input() {
         if (event.message == WM_CHAR) character(state.renderer, static_cast<wchar_t>(event.wParam));
         else if (event.message==WM_MOUSEWHEEL)
             mouse_wheel(state.renderer,static_cast<float>(GET_WHEEL_DELTA_WPARAM(event.wParam))/WHEEL_DELTA);
+        else if (event.message == WM_LBUTTONUP) {
+            if (static_cast<uint64_t>(event.wParam) == state.left_press_seq.load(std::memory_order_acquire)) {
+                state.pointer_captured = false;
+                apply_button_locked(0, false, GET_X_LPARAM(event.lParam), GET_Y_LPARAM(event.lParam), false);
+            }
+        }
+        else if (event.message == WM_RBUTTONDOWN || event.message == WM_RBUTTONUP)
+            apply_button_locked(1, event.message == WM_RBUTTONDOWN, GET_X_LPARAM(event.lParam), GET_Y_LPARAM(event.lParam), false);
+        else if (event.message == WM_MBUTTONDOWN || event.message == WM_MBUTTONUP)
+            apply_button_locked(2, event.message == WM_MBUTTONDOWN, GET_X_LPARAM(event.lParam), GET_Y_LPARAM(event.lParam), false);
         else if (event.message == WM_KEYDOWN || event.message == WM_KEYUP ||
                  event.message == WM_SYSKEYDOWN || event.message == WM_SYSKEYUP)
             key(state.renderer, static_cast<unsigned>(event.wParam), event.message == WM_KEYDOWN || event.message == WM_SYSKEYDOWN);
     }
     if (!events.empty()) state.dirty = true;
 }
+bool peek_raw_mouse_buttons(LPARAM raw_handle) noexcept {
+    const HWND canvas = state.canvas.load();
+    if (!canvas || !raw_handle) return false;
+    RAWINPUT raw{};
+    UINT size = sizeof(raw);
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(raw_handle), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == UINT(-1) ||
+        size < sizeof(RAWINPUTHEADER) || raw.header.dwType != RIM_TYPEMOUSE) return false;
+    const USHORT flags = raw.data.mouse.usButtonFlags;
+    const bool has_wheel = (flags & RI_MOUSE_WHEEL) != 0;
+    if (!has_wheel && !(flags & (RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_UP |
+                                 RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_UP))) return false;
+    POINT screen{};
+    if (!real_cursor_pos(screen)) return false;
+    POINT client_pt = screen;
+    if (!ScreenToClient(canvas, &client_pt)) return false;
+    const LPARAM packed = MAKELPARAM(client_pt.x, client_pt.y);
+    RECT bounds{};
+    const bool over_canvas = GetClientRect(canvas,&bounds) && PtInRect(&bounds,client_pt);
+    bool swallow = false;
+    std::deque<MSG> queued;
+    if (has_wheel && over_canvas) {
+        const SHORT delta = static_cast<SHORT>(raw.data.mouse.usButtonData);
+        if (delta != 0) {
+            state.last_raw_wheel_ms.store(GetTickCount64(), std::memory_order_release);
+            queued.push_back(MSG{canvas, WM_MOUSEWHEEL, MAKEWPARAM(0, delta), packed});
+        }
+        swallow = true;
+    }
+    if ((flags & RI_MOUSE_LEFT_BUTTON_UP) && state.left_held.load(std::memory_order_acquire))
+        queued.push_back(MSG{canvas, WM_LBUTTONUP, static_cast<WPARAM>(state.left_press_seq.load(std::memory_order_acquire)), packed});
+    if ((flags & RI_MOUSE_RIGHT_BUTTON_DOWN) && over_canvas) {
+        queued.push_back(MSG{canvas, WM_RBUTTONDOWN, 0, packed});
+        swallow = true;
+    }
+    if ((flags & RI_MOUSE_RIGHT_BUTTON_UP) && (over_canvas || state.right_held.load(std::memory_order_acquire))) {
+        queued.push_back(MSG{canvas, WM_RBUTTONUP, 0, packed});
+        swallow = true;
+    }
+    if ((flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) && over_canvas) {
+        queued.push_back(MSG{canvas, WM_MBUTTONDOWN, 0, packed});
+        swallow = true;
+    }
+    if ((flags & RI_MOUSE_MIDDLE_BUTTON_UP) && (over_canvas || state.middle_held.load(std::memory_order_acquire))) {
+        queued.push_back(MSG{canvas, WM_MBUTTONUP, 0, packed});
+        swallow = true;
+    }
+    if (!queued.empty()) {
+        std::scoped_lock lock(state.input_mutex);
+        for (const auto& m : queued) state.input_queue.push_back(m);
+    }
+    return swallow;
+}
 LRESULT CALLBACK input_hook(int code, WPARAM removed, LPARAM data) {
     if (code >= 0 && removed == PM_REMOVE && !state.stopping && visible()) {
         auto& message = *reinterpret_cast<MSG*>(data);
         if (message.hwnd == state.owner && GetForegroundWindow() == state.owner) {
-            if (message.message==WM_MOUSEWHEEL) {
-                const POINT point{GET_X_LPARAM(message.lParam),GET_Y_LPARAM(message.lParam)};
-                if (WindowFromPoint(point)==state.canvas.load()) {
-                    std::scoped_lock lock(state.input_mutex);state.input_queue.push_back(message);
+            if (message.message == WM_INPUT) {
+                if (peek_raw_mouse_buttons(message.lParam))
+                    message.message = WM_NULL;
+            }
+            if (message.message == WM_RBUTTONDOWN || message.message == WM_RBUTTONUP ||
+                message.message == WM_MBUTTONDOWN || message.message == WM_MBUTTONUP) {
+                const HWND canvas=state.canvas.load();
+                POINT pt{GET_X_LPARAM(message.lParam),GET_Y_LPARAM(message.lParam)};
+                RECT bounds{};
+                const bool release=(message.message==WM_RBUTTONUP && state.right_held.load()) ||
+                                   (message.message==WM_MBUTTONUP && state.middle_held.load());
+                if(canvas && ClientToScreen(message.hwnd,&pt) && ScreenToClient(canvas,&pt) &&
+                   GetClientRect(canvas,&bounds) && (release || PtInRect(&bounds,pt))){
+                    std::scoped_lock lock(state.input_mutex);
+                    state.input_queue.push_back(MSG{canvas,message.message,0,MAKELPARAM(pt.x,pt.y)});
                     message.message=WM_NULL;
+                }
+            }
+            if (message.message == WM_MOUSEWHEEL) {
+                const POINT point{GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)};
+                RECT bounds{};
+                if (GetWindowRect(state.canvas.load(),&bounds) && PtInRect(&bounds,point)) {
+                    if (GetTickCount64() - state.last_raw_wheel_ms.load(std::memory_order_acquire) >= 35) {
+                        std::scoped_lock lock(state.input_mutex);
+                        state.input_queue.push_back(message);
+                    }
+                    message.message = WM_NULL;
                 }
             }
             const bool keyboard = message.message >= WM_KEYFIRST && message.message <= WM_KEYLAST;
@@ -229,7 +456,7 @@ void frame() {
     {
         std::scoped_lock rlock(state.renderer_mutex);
         if (!state.renderer) return;
-        drain_input();
+        drain_input_locked();
         if(state.dirty)state.settling=2;
         const int logical_width=state.width;
         const int logical_height=state.height;
@@ -329,45 +556,41 @@ LRESULT CALLBACK canvas_proc(HWND window, UINT message, WPARAM key, LPARAM data)
     case WM_TIMER:
         if (state.shown) {
             if (state.input_active && GetForegroundWindow() != state.owner) release_focus();
-            drain_input();
+            { std::scoped_lock lock(state.renderer_mutex); drain_input_locked(); }
+            poll_hover_cursor();
             if (wuwa_live_preview::first_frame.exchange(false) || state.dirty || state.settling || GetTickCount64() - state.last_draw >= 250) frame();
         }
         return 0;
     case WM_MOUSEMOVE: {
-        {
-            std::scoped_lock rlock(state.renderer_mutex);
-            mouse_move(state.renderer, GET_X_LPARAM(data)/state.scale, GET_Y_LPARAM(data)/state.scale);
-        }
+        apply_mouse_move(GET_X_LPARAM(data), GET_Y_LPARAM(data));
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0}; TrackMouseEvent(&track);
-        state.dirty = true; return 0;
+        return 0;
     }
     case WM_MOUSELEAVE:
-        {
-            std::scoped_lock rlock(state.renderer_mutex);
-            mouse_move(state.renderer, -FLT_MAX, -FLT_MAX);
-            for (int button=0;button<3;++button) mouse_button(state.renderer,button,false);
+        if (!state.pointer_captured) {
+            state.cursor_inside = false;
+            state.last_cursor_x = state.last_cursor_y = -2147483647;
+            {
+                std::scoped_lock rlock(state.renderer_mutex);
+                mouse_move(state.renderer, -FLT_MAX, -FLT_MAX);
+            }
+            state.dirty = true;
         }
-        state.dirty=true;return 0;
-    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+        return 0;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_MBUTTONDOWN:
     case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
-        const bool down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN;
+        const bool down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK || message == WM_MBUTTONDOWN;
         const int button = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ? 0 :
-                           message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ? 1 : 2;
-        if (down) state.input_active = true;
-        {
-            std::scoped_lock rlock(state.renderer_mutex);
-            if (down) focus(state.renderer, true);
-            mouse_move(state.renderer, GET_X_LPARAM(data)/state.scale, GET_Y_LPARAM(data)/state.scale);
-            mouse_button(state.renderer, button, down);
-        }
-        state.dirty = true; return 0;
+                           (message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK || message == WM_RBUTTONUP) ? 1 : 2;
+        if (button == 0 && !down) state.pointer_captured = false;
+        apply_mouse_button(button, down, GET_X_LPARAM(data), GET_Y_LPARAM(data), false);
+        return 0;
     }
+    case WM_CONTEXTMENU:
+        return 0;
     case WM_CAPTURECHANGED:
-        {
-            std::scoped_lock rlock(state.renderer_mutex);
-            for (int button = 0; button < 3; ++button) mouse_button(state.renderer, button, false);
-        }
-        state.dirty = true; return 0;
+        if (!state.pointer_captured) release_pointer_buttons();
+        return 0;
     case WM_MOUSEWHEEL:
         {
             std::scoped_lock rlock(state.renderer_mutex);
@@ -410,6 +633,62 @@ LRESULT CALLBACK parent_proc(HWND window, UINT message, WPARAM key, LPARAM data,
         RECT current{};GetWindowRect(window,&current);
         if(current.left==position.x&&current.top==position.y)position.flags|=SWP_NOMOVE;
         if(current.right-current.left==position.cx&&current.bottom-current.top==position.cy)position.flags|=SWP_NOSIZE;
+    }
+    if (state.shown && !state.stopping &&
+        (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+         message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ||
+         message == WM_MBUTTONDOWN || message == WM_MBUTTONUP ||
+         message == WM_MOUSEMOVE || message == WM_MOUSEWHEEL)) {
+        // WuWaCamera 1.2's poll_pointer() dispatches pointer messages to the host HWND instead of child canvases.
+        if (const HWND canvas = state.canvas.load(); canvas && IsWindowVisible(canvas)) {
+            RECT canvas_rect{};
+            if (message == WM_MOUSEWHEEL) {
+                POINT screen{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+                if (GetWindowRect(canvas, &canvas_rect) && PtInRect(&canvas_rect, screen)) {
+                    if (GetTickCount64() - state.last_raw_wheel_ms.load(std::memory_order_acquire) >= 35) {
+                        std::scoped_lock rlock(state.renderer_mutex);
+                        if (state.renderer)
+                            wuwa_live_embedded::mouse_wheel(state.renderer, static_cast<float>(GET_WHEEL_DELTA_WPARAM(key)) / WHEEL_DELTA);
+                        state.dirty = true;
+                    }
+                    return 0;
+                }
+            } else {
+                POINT screen{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+                if (GetWindowRect(canvas, &canvas_rect) && ClientToScreen(window, &screen)) {
+                    const bool in_canvas = PtInRect(&canvas_rect, screen) != FALSE;
+                    const bool host_captured = GetCapture() == window;
+                    const bool is_left_down = message == WM_LBUTTONDOWN;
+                    const bool is_left_up = message == WM_LBUTTONUP;
+                    const bool is_right_down = message == WM_RBUTTONDOWN;
+                    const bool is_right_up = message == WM_RBUTTONUP;
+                    const bool is_mid_down = message == WM_MBUTTONDOWN;
+                    const bool is_mid_up = message == WM_MBUTTONUP;
+                    const bool any_held = state.pointer_captured || state.right_held.load(std::memory_order_acquire) || state.middle_held.load(std::memory_order_acquire);
+                    const bool take = ((is_left_down || is_right_down || is_mid_down) && in_canvas && !host_captured) ||
+                        ((is_left_up || is_right_up || is_mid_up || message == WM_MOUSEMOVE) &&
+                         (any_held || (in_canvas && !host_captured)));
+                    if (take) {
+                        POINT client_pt = screen;
+                        ScreenToClient(canvas, &client_pt);
+                        if (is_left_down) {
+                            state.pointer_captured = true;
+                            apply_mouse_button(0, true, client_pt.x, client_pt.y, true);
+                        } else if (is_left_up) {
+                            state.pointer_captured = false;
+                            apply_mouse_button(0, false, client_pt.x, client_pt.y, true);
+                        } else if (is_right_down || is_right_up) {
+                            apply_mouse_button(1, is_right_down, client_pt.x, client_pt.y, true);
+                        } else if (is_mid_down || is_mid_up) {
+                            apply_mouse_button(2, is_mid_down, client_pt.x, client_pt.y, true);
+                        } else {
+                            apply_mouse_move(client_pt.x, client_pt.y);
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
     }
     if(message==WM_LBUTTONDOWN)state.host_click=true;
     const auto result = DefSubclassProc(window, message, key, data);
@@ -503,11 +782,36 @@ LRESULT CALLBACK standalone_input_hook_proc(int code, WPARAM removed, LPARAM dat
         const HWND owner = standalone.game_hwnd.load(std::memory_order_acquire);
         const HWND win = standalone.window.load(std::memory_order_acquire);
         if (owner && win && message.hwnd == owner && GetForegroundWindow() == owner) {
+            if (message.message == WM_INPUT && message.lParam) {
+                RAWINPUT raw{};
+                UINT sz = sizeof(raw);
+                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(message.lParam), RID_INPUT, &raw, &sz, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+                    sz >= sizeof(RAWINPUTHEADER) && raw.header.dwType == RIM_TYPEMOUSE) {
+                    const USHORT flags = raw.data.mouse.usButtonFlags;
+                    POINT screen{};
+                    if (real_cursor_pos(screen) && WindowFromPoint(screen) == win) {
+                        if (flags & RI_MOUSE_WHEEL) {
+                            const SHORT delta = static_cast<SHORT>(raw.data.mouse.usButtonData);
+                            if (delta != 0) {
+                                standalone.last_raw_wheel_ms.store(GetTickCount64(), std::memory_order_release);
+                                std::scoped_lock lock(standalone.input_mutex);
+                                standalone.input_queue.push_back(MSG{win, WM_MOUSEWHEEL, MAKEWPARAM(0, delta), MAKELPARAM(screen.x, screen.y)});
+                            }
+                            message.message = WM_NULL;
+                        } else if (flags & (RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_UP |
+                                            RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_UP)) {
+                            message.message = WM_NULL;
+                        }
+                    }
+                }
+            }
             if (message.message == WM_MOUSEWHEEL) {
                 const POINT point{GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)};
                 if (WindowFromPoint(point) == win) {
-                    std::scoped_lock lock(standalone.input_mutex);
-                    standalone.input_queue.push_back(message);
+                    if (GetTickCount64() - standalone.last_raw_wheel_ms.load(std::memory_order_acquire) >= 35) {
+                        std::scoped_lock lock(standalone.input_mutex);
+                        standalone.input_queue.push_back(message);
+                    }
                     message.message = WM_NULL;
                 }
             }
@@ -1031,6 +1335,33 @@ Touch touch(std::uint32_t language, Failure& failure) {
 bool visible() {
     const auto canvas = state.canvas.load();
     return canvas && IsWindowVisible(canvas);
+}
+void forward_pointer(HWND game,bool right,short wheel) {
+    const HWND canvas=state.canvas.load();
+    if(!canvas || !IsWindowVisible(canvas) || GetForegroundWindow()!=game){
+        forwarded_right.store(false,std::memory_order_release);
+        return;
+    }
+    POINT screen{};
+    RECT bounds{};
+    if(!real_cursor_pos(screen)||!GetWindowRect(canvas,&bounds))return;
+    const bool inside=PtInRect(&bounds,screen)!=FALSE;
+    const bool prev_right=forwarded_right.exchange(right,std::memory_order_acq_rel);
+    const bool held=state.right_held.load(std::memory_order_acquire);
+    if(!inside&&!held)return;
+    const LPARAM pos=MAKELPARAM(screen.x-bounds.left,screen.y-bounds.top);
+    const auto now=GetTickCount64();
+    std::scoped_lock lock(state.input_mutex);
+    // Only forward edges of ReShade's own right-button signal so we never
+    // synthesize a fake WM_RBUTTONUP while canvas_proc / input_hook owns the press.
+    if(right && !prev_right && !held && inside)
+        state.input_queue.push_back(MSG{canvas,WM_RBUTTONDOWN,0,pos});
+    else if(!right && prev_right && held)
+        state.input_queue.push_back(MSG{canvas,WM_RBUTTONUP,0,pos});
+    if(inside&&wheel&&now-state.last_raw_wheel_ms.load()>=35){
+        const int delta=std::abs(int(wheel))<WHEEL_DELTA?int(wheel)*WHEEL_DELTA:int(wheel);
+        state.input_queue.push_back(MSG{canvas,WM_MOUSEWHEEL,MAKEWPARAM(0,delta),pos});
+    }
 }
 bool standalone_sync(HWND game_hwnd, bool open, std::uint32_t language, const char* hotkey_hint) {
     if (state.stopping.load(std::memory_order_acquire) || state.failed.load(std::memory_order_acquire) ||

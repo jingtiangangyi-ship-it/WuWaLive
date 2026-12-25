@@ -64,3 +64,6 @@
 /Game/Aki/Character/Role/MaleXL/Qiushui/R2T1QiushuiMd10011/Model/R2T1QiushuiMd10011_Skeleton.R2T1QiushuiMd10011_Skeleton	/Game/Aki/Character/Role/MaleXL/Qiushui/R2T1QiushuiMd10011/Model/R2T1QiushuiMd10011.R2T1QiushuiMd10011
 /Game/Aki/Character/Role/MaleXL/Qiuyuan/R2T1QiuyuanMd10011/Model/R2T1QiuyuanMd10011_Skeleton.R2T1QiuyuanMd10011_Skeleton	/Game/Aki/Character/Role/MaleXL/Qiuyuan/R2T1QiuyuanMd10011/Model/R2T1QiuyuanMd10011.R2T1QiuyuanMd10011
 /Game/Aki/Character/Role/MaleXL/Yuanwu/R2T1YuanwuMd10011/Model/R2T1YuanwuMd10011_Skeleton.R2T1YuanwuMd10011_Skeleton	/Game/Aki/Character/Role/MaleXL/Yuanwu/R2T1YuanwuMd10011/Model/R2T1YuanwuMd10011.R2T1YuanwuMd10011
+/Game/Aki/Character/Role/FemaleXL/Anna/R2T1AnnaMd10011/Model/R2T1AnnaMd10011_Skeleton.R2T1AnnaMd10011_Skeleton	/Game/Aki/Character/Role/FemaleXL/Anna/R2T1AnnaMd10011/Model/R2T1AnnaMd10011.R2T1AnnaMd10011
+/Game/Aki/Character/Role/FemaleMS/Luxier/R2T1LuxierMd10011/Model/R2T1LuxierMd10011_Skeleton.R2T1LuxierMd10011_Skeleton	/Game/Aki/Character/Role/FemaleMS/Luxier/R2T1LuxierMd10011/Model/R2T1LuxierMd10011.R2T1LuxierMd10011
+/Game/Aki/Character/Role/FemaleM/Aimoxishi/R2T1AimoxishiMd10011/Model/R2T1AimoxishiMd10011_Skeleton.R2T1AimoxishiMd10011_Skeleton	/Game/Aki/Character/Role/FemaleM/Aimoxishi/R2T1AimoxishiMd10011/Model/R2T1AimoxishiMd10011.R2T1AimoxishiMd10011

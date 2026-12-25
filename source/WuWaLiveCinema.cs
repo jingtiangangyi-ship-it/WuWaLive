@@ -33,7 +33,8 @@ namespace WuWaLive
         private static readonly IntPtr cinemaSweepPointer = Marshal.GetFunctionPointerForDelegate(cinemaSweep);
         private static CinemaBindings cinemaBindings;
         private static string cinemaBindingStatus;
-        private static object cinemaActor, cinemaController, cinemaPreviousTarget;
+        private static object cinemaActor, cinemaController, cinemaPreviousTarget, stagePpvActor;
+        private static bool stageHudHidden;
         private static Coordinates cinemaStartRoot;
         private static CinemaFrame cinemaInitial;
         private static int cinemaShot = -1, cinemaSequence;
@@ -88,6 +89,58 @@ namespace WuWaLive
                 }
             }
         }
+        private static void StopStageOptics(long nowMs)
+        {
+            object ppv = stagePpvActor; stagePpvActor = null;
+            if(ppv != null && cinemaBindings != null) {
+                try {
+                    if(ValidObject(ppv)) {
+                        cinemaBindings.DisablePostProcess(ppv);
+                        cinemaBindings.Destroy.Invoke(ppv, null);
+                    }
+                } catch {}
+            }
+            if(stageHudHidden && cinemaBindings != null) {
+                stageHudHidden = false;
+                try { cinemaBindings.Hud(0, nowMs); } catch {}
+            }
+        }
+        private static void UpdateStageOptics(bool allowed, long nowMs)
+        {
+            if(!allowed || cinemaBindings == null || cinemaPlan == null) {
+                StopStageOptics(nowMs);
+                return;
+            }
+            object playerActor = player.Actor != null ? api.NativeActor(player.Actor) : null;
+            if(!ValidObject(playerActor)) { StopStageOptics(nowMs); return; }
+            try {
+                var frame = new CinemaFrame { Size = 176, Operation = 2, Now = nowMs * 1000 + 1 };
+                if(cinemaPlan(ref frame, IntPtr.Zero) == 0 || frame.Status == 0) {
+                    StopStageOptics(nowMs);
+                    return;
+                }
+                bool wantHud = frame.HideHud != 0;
+                if(wantHud || stageHudHidden) {
+                    cinemaBindings.Hud(frame.HideHud, nowMs);
+                    stageHudHidden = wantHud;
+                }
+                bool wantPpv = frame.Dof != 0 || frame.Bloom > 0.005f || frame.Vignette > 0.005f;
+                if(wantPpv && cinemaBindings.CanPostProcessVolume) {
+                    if(!ValidObject(stagePpvActor)) stagePpvActor = cinemaBindings.SpawnPostProcess(playerActor);
+                    if(ValidObject(stagePpvActor)) cinemaBindings.ApplyPostProcess(stagePpvActor, frame);
+                } else if(stagePpvActor != null) {
+                    object ppv = stagePpvActor; stagePpvActor = null;
+                    try {
+                        if(ValidObject(ppv)) {
+                            cinemaBindings.DisablePostProcess(ppv);
+                            cinemaBindings.Destroy.Invoke(ppv, null);
+                        }
+                    } catch {}
+                }
+            } catch {
+                StopStageOptics(nowMs);
+            }
+        }
         private static void UpdateCinema(Config config,string blocked)
         {
             bool requested = config.IdleCinema == 1 && config.Enabled == 1;
@@ -96,9 +149,15 @@ namespace WuWaLive
                 cinemaArmed = false;
                 if(cinemaActor != null)StopCinema();
                 else if(requested && cinemaReport != null)cinemaReport(0,0,0,0,0);
+                // Allow Stage Optics even while player walks/poses as long as plugin enabled & not hard-blocked!
+                UpdateStageOptics(config.Enabled == 1 && blocked != "DISABLED" && blocked != "PLOT" && blocked != "COMBAT" && blocked != "PHOTO", clockMs());
                 return;
             }
-            if(!requested && cinemaActor == null)return;
+            if(!requested && cinemaActor == null) {
+                UpdateStageOptics(config.Enabled == 1, clockMs());
+                return;
+            }
+            StopStageOptics(clockMs());
             if(cinemaActor == null && !cinemaArmed)return;
             if(cinemaBindings == null || cinemaPlan == null || cinemaReport == null) {
                 cinemaArmed = false;lastError = cinemaBindings == null ? cinemaBindingStatus : "CINEMA_BRIDGE_UNAVAILABLE";Trace(lastError);
@@ -188,6 +247,9 @@ namespace WuWaLive
             private readonly ConstructorInfo vectorConstructor,rotationConstructor,scaleConstructor,transformConstructor;
             private readonly Type hitType,collisionType,blendType,ignoreType,traceType,drawType;
             private readonly Func<object> cameraClass;
+            private readonly Func<object> ppvClass;
+            private readonly PropertyInfo ppvSettings, ppvPriority, ppvWeight, ppvEnabled, ppvUnbound;
+            internal bool CanPostProcessVolume { get { return ppvClass != null && ppvSettings != null && ppvUnbound != null && ppvEnabled != null && ppvWeight != null; } }
             private readonly PropertyInfo postProcess,postWeight,hitBlocking,hitPenetrating,hitTime,uiInstance,rootAlpha,uiLayerInstance;
             private readonly PropertyInfo[] dofValues,dofOverrides;
             private long nextFocusSample;
@@ -274,6 +336,66 @@ namespace WuWaLive
                 ConstructorInfo constructor=subclass.GetConstructor(new Type[]{staticClass.ReturnType});if(constructor==null)throw new MissingMethodException("TSubclassOf camera constructor");
                 var factory=new DynamicMethod("WuWaLiveCameraClass",typeof(object),Type.EmptyTypes,typeof(LiveHost),true);var il=factory.GetILGenerator();
                 il.Emit(OpCodes.Call,staticClass);il.Emit(OpCodes.Newobj,constructor);il.Emit(OpCodes.Box,subclass);il.Emit(OpCodes.Ret);cameraClass=(Func<object>)factory.CreateDelegate(typeof(Func<object>));
+                try {
+                    Type ppvType = engine.GetType("UnrealEngine.APostProcessVolume", false);
+                    if (ppvType != null) {
+                        MethodInfo ppvStatic = ppvType.GetMethod("StaticClass", BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly);
+                        if (ppvStatic != null) {
+                            var ppvFactory = new DynamicMethod("WuWaLivePpvClass", typeof(object), Type.EmptyTypes, typeof(LiveHost), true);
+                            var pil = ppvFactory.GetILGenerator();
+                            pil.Emit(OpCodes.Call, ppvStatic); pil.Emit(OpCodes.Newobj, constructor); pil.Emit(OpCodes.Box, subclass); pil.Emit(OpCodes.Ret);
+                            ppvClass = (Func<object>)ppvFactory.CreateDelegate(typeof(Func<object>));
+                            ppvSettings = ppvType.GetProperty("Settings", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                            ppvPriority = ppvType.GetProperty("Priority", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                            ppvWeight = ppvType.GetProperty("BlendWeight", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                            ppvEnabled = ppvType.GetProperty("bEnabled", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                            ppvUnbound = ppvType.GetProperty("bUnbound", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                        }
+                    }
+                } catch { ppvClass = null; }
+            }
+            internal object SpawnPostProcess(object world) {
+                if (!CanPostProcessVolume) return null;
+                object rotation=rotationConstructor.Invoke(new object[]{0f,0f,0f}),position=Vector(0,0,0),scale=scaleConstructor.Invoke(new object[]{1f,1f,1f});
+                object transform=transformConstructor.Invoke(new object[]{rotation,position,scale});
+                object actor = spawn.Invoke(null,new object[]{world,ppvClass(),transform,Enum.Parse(collisionType,"AlwaysSpawn")});
+                if (ValidObject(actor)) {
+                    ppvUnbound.SetValue(actor, true, null);
+                    if (ppvPriority != null) ppvPriority.SetValue(actor, 10000f, null);
+                    ppvEnabled.SetValue(actor, true, null);
+                    ppvWeight.SetValue(actor, 1f, null);
+                }
+                return actor;
+            }
+            internal void DisablePostProcess(object actor) {
+                if (!CanPostProcessVolume || !ValidObject(actor)) return;
+                ppvWeight.SetValue(actor, 0f, null);
+                ppvEnabled.SetValue(actor, false, null);
+            }
+            internal void ApplyPostProcess(object actor, CinemaFrame frame) {
+                if (!CanPostProcessVolume || !ValidObject(actor)) return;
+                ppvUnbound.SetValue(actor, true, null);
+                if (ppvPriority != null) ppvPriority.SetValue(actor, 10000f, null);
+                ppvEnabled.SetValue(actor, true, null);
+                ppvWeight.SetValue(actor, 1f, null);
+                object settings = ppvSettings.GetValue(actor, null);
+                if (settings == null) return;
+                if (vignette != null && overrideVignette != null) {
+                    overrideVignette.SetValue(settings, frame.Vignette > 0.005f, null);
+                    if (frame.Vignette > 0.005f) vignette.SetValue(settings, frame.Vignette, null);
+                }
+                if (bloom != null && overrideBloom != null) {
+                    overrideBloom.SetValue(settings, frame.Bloom > 0.005f, null);
+                    if (frame.Bloom > 0.005f) bloom.SetValue(settings, frame.Bloom, null);
+                }
+                float[] values = focusValues;
+                values[0] = frame.Fstop; values[1] = frame.Distance;
+                values[2] = frame.BlurAmount; values[3] = frame.BlurRadius;
+                for (int i = 0; i < 4; ++i) {
+                    dofOverrides[i].SetValue(settings, frame.Dof != 0, null);
+                    if (frame.Dof != 0) dofValues[i].SetValue(settings, values[i], null);
+                }
+                ppvSettings.SetValue(actor, settings, null);
             }
             private object Vector(double x,double y,double z){return vectorConstructor.Invoke(new object[]{x,y,z});}
             internal object SpawnCamera(object world) {

@@ -74,6 +74,8 @@ namespace WuWaLive { public static partial class LiveHost {
         if(mesh.EndsWith(".R2T1KanteleilaMd10011",System.StringComparison.OrdinalIgnoreCase))return "/Game/Aki/Character/Role/FemaleXL/Kanteleila/R2T1KanteleilaMd10011/ABP_Performance_Kanteleila_PC.ABP_Performance_Kanteleila_PC_C";
         if(mesh.EndsWith(".R2T1FuluoluoMd10011",System.StringComparison.OrdinalIgnoreCase))return "/Game/Aki/Character/Role/FemaleM/Fuluoluo/R2T1FuluoluoMd10011/ABP_Performance_Fuluoluo_PC.ABP_Performance_Fuluoluo_PC_C";
         if(mesh.EndsWith(".R2T1XuanlingMd10011",System.StringComparison.OrdinalIgnoreCase))return "/Game/Aki/Character/Role/FemaleM/Xuanling/R2T1XuanlingMd10011/ABP_Performance_Xuanling_PC.ABP_Performance_Xuanling_PC_C";
+        if(mesh.EndsWith(".R2T1AnnaMd10011",System.StringComparison.OrdinalIgnoreCase))return "/Game/Aki/Character/Role/FemaleXL/Anna/R2T1AnnaMd10011/ABP_Performance_Anna_PC.ABP_Performance_Anna_PC_C";
+        if(mesh.EndsWith(".R2T1LuxierMd10011",System.StringComparison.OrdinalIgnoreCase))return "/Game/Aki/Character/Role/FemaleMS/Luxier/R2T1LuxierMd10011/ABP_Performance_Luxier_PC.ABP_Performance_Luxier_PC_C";
         return null;
     }
 }}

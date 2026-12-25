@@ -27,17 +27,20 @@ public:
                tick==frame.tick?Mode::Native:Mode::Missing;
     }
 };
+template<class MirrorFn>
 inline bool finish(Route::Mode mode,const wuwa_live_dance::Clip& clip,const choreography::Frame& frame,
                    int side,const pose::Transform* evaluated,pose::Transform* output,int count,
-                   bool pov,wuwa_live_dance::LiveFabric& fabric,bool cloth,const char*& applied){
+                   bool pov,wuwa_live_dance::LiveFabric& fabric,bool cloth,const char*& applied,
+                   bool ownStage,bool mirrored,MirrorFn&& mirrorPose,int castIndex=-1){
     if(mode==Route::Mode::Missing)return false;
     if(mode==Route::Mode::Native){
         std::copy_n(evaluated,count,output);
         applied="native";
         return true;
     }
-    if(!clip.apply(frame,side,output,count,pov))return false;
-    applied=fabric.apply(clip,frame,side,output,cloth);
+    if(!clip.apply(frame,side,output,count,pov,ownStage,castIndex))return false;
+    if(mirrored&&!mirrorPose(output))return false;
+    applied=fabric.apply(clip,frame,side,output,cloth,ownStage,!mirrored);
     return true;
 }
 // Validate the Studio actor before letting Poser evaluate its compiled motion.

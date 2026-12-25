@@ -11,17 +11,30 @@ internal sealed class PlaybackAssets(string root)
         var path = Path.Combine(directory, filename);
         return File.Exists(path) ? path : fallback;
     }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
+
+    internal static void LinkOrCopy(string src, string dst)
+    {
+        if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(dst), StringComparison.OrdinalIgnoreCase)) return;
+        if (File.Exists(dst)) File.Delete(dst);
+        if (!CreateHardLinkW(dst, src, IntPtr.Zero)) File.Copy(src, dst, true);
+    }
+
     internal static string? SnapshotSource(string directory, string filename, string? source)
     {
         if (source is null) return null;
         var path = Path.Combine(directory, filename);
-        if (!string.Equals(Path.GetFullPath(source), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) File.Copy(source, path);
+        LinkOrCopy(source, path);
         return path;
     }
     internal static void CopyFiles(string source, string destination, IEnumerable<string> files)
     {
         foreach (var filename in files)
-            if (File.Exists(Path.Combine(source, filename))) File.Copy(Path.Combine(source, filename), Path.Combine(destination, filename));
+        {
+            var s = Path.Combine(source, filename);
+            if (File.Exists(s)) LinkOrCopy(s, Path.Combine(destination, filename));
+        }
     }
 
     internal static JsonObject Placement(SquadPlacement? value)

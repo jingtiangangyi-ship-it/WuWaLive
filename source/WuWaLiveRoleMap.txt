@@ -75,3 +75,6 @@
 1607	Kanteleila	FemaleXL	坎特蕾拉	Cantarella
 1608	Fuluoluo	FemaleM	弗洛洛	Phrolova
 1610	Xuanling	FemaleM	秧秧·玄翎	Yangyang: Xuanling
+1213	Anna	FemaleXL	安娜	Anna
+1513	Luxier	FemaleMS	露希尔	Lucielle
+1731	Aimoxishi	FemaleM	哀莫西什	Amethyst

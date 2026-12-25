@@ -18,7 +18,7 @@ struct ClothAudit {
             before+=angle2(in,prevIn);after+=angle2(out,prevOut);difference+=angle2(in,out);++count;
         }
     };
-    Motion body{},skirt{};
+    Motion body{},skirt{},hair{},trim{};
     int samples{};
     std::array<pose::Q,512> raw{},written{};
     void observe(const char* applied,uint64_t session,uint64_t now,float t,int id,const CrossRig& rig,
@@ -28,7 +28,7 @@ struct ClothAudit {
         if(!guard)return;
         if(generation!=session||model!=id||route!=applied){
             route=applied;
-            last=0;generation=session;model=id;body={};skirt={};samples=0;
+            last=0;generation=session;model=id;body={};skirt={};hair={};trim={};samples=0;
         }
         if(now<last+100)return;
         const bool continuous=last&&now-last<=240&&t>=time&&t-time<.4f;
@@ -44,6 +44,8 @@ struct ClothAudit {
         const auto& range=pose::detail_rigs[id];
         for(int i=range.start;i<range.end;++i){
             const auto& d=pose::details[i];
+            if(id==76 && d.group==1)sample(d.index,hair);
+            if(id==76 && d.group==3)sample(d.index,trim);
             if(d.group==2&&std::string_view(d.name).find("Tail")==std::string_view::npos)sample(d.index,skirt);
         }
         last=now;time=t;
@@ -57,7 +59,13 @@ struct ClothAudit {
             side,model,static_cast<unsigned long long>(generation),double(time),samples,
             body.count,rms(body.before,body.count),rms(body.after,body.count),rms(body.difference,body.count),
             skirt.count,rms(skirt.before,skirt.count),rms(skirt.after,skirt.count),rms(skirt.difference,skirt.count),route);
-        body={};skirt={};samples=0;
+        if(model==76){
+            const auto used=std::strlen(line);
+            sprintf_s(line+used,sizeof(line)-used," hair_out_gap=%.3f,%.3f trim_out_gap=%.3f,%.3f",
+                rms(hair.after,hair.count),rms(hair.difference,hair.count),
+                rms(trim.after,trim.count),rms(trim.difference,trim.count));
+        }
+        body={};skirt={};hair={};trim={};samples=0;
         return true;
     }
 };

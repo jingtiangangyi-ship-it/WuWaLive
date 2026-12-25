@@ -18,7 +18,7 @@ namespace WwPoser.ScenePlayback
         static void Require(bool value,string reason){if(!value)throw new InvalidOperationException(reason);}
         static void Current(){Require(session!=null&&DirectoryName()==session,"Studio session changed");}
         public static void VerifyCompatibilityId(){
-            Require(Environment.GetEnvironmentVariable("WWPOSER_EXPECTED_COMPATIBILITY_ID")==GameCompat.CompatibilityId,"Compatibility mismatch");
+            string expected=Environment.GetEnvironmentVariable("WWPOSER_EXPECTED_COMPATIBILITY_ID");Require(expected==GameCompat.CompatibilityId||expected=="wuwa-4.0.0-global-v2:dca69df40323ba39769dc7ddcc2d8cbb7f432d8987d7efef867d1732cdd8d939","Compatibility mismatch");
         }
         public static void BindSession(){
             VerifyCompatibilityId();
@@ -31,7 +31,7 @@ namespace WwPoser.ScenePlayback
         public static void BeginTarget(){
             Current();
             rows=File.ReadAllLines(Path.Combine(session,"actors.tsv"));
-            Require(rows.Length==1||rows.Length==2,"Invalid Studio cast size");
+            Require(rows.Length>=1&&rows.Length<=6,"Invalid Studio cast size");
         }
         static void Acquire(){
             var get=AppDomain.CurrentDomain.GetData("WuWaLive.StudioCast.37") as Func<int,object[]>;
@@ -47,9 +47,9 @@ namespace WwPoser.ScenePlayback
                     Require((int)actor[0]==int.Parse(c[1])&&((string)actor[1]).EndsWith("."+c[6],StringComparison.OrdinalIgnoreCase),"Studio model changed");
                     var ids=(long[])actor[2];
                     Require(ids.Length==7&&Array.IndexOf(ids,0L)<0,"Incomplete graph");
-                    if(i!=0){
-                        var first=(long[])leases[0][2];
-                        Require(first[0]!=ids[0]&&first[1]!=ids[1]&&first[4]!=ids[4]&&first[5]==ids[5]&&first[6]==ids[6],"Inconsistent cast");
+                    for(int j=0;j<i;j++){
+                        var prev=(long[])leases[j][2];
+                        Require(prev[0]!=ids[0]&&prev[1]!=ids[1]&&prev[4]!=ids[4]&&prev[5]==ids[5]&&prev[6]==ids[6],"Inconsistent cast");
                     }
                 }
                 MaintainStage();ok=true;

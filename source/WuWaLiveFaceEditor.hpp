@@ -145,7 +145,7 @@ class Editor {
     inline static Library library_;
     inline static std::vector<std::string> imported_stars_;
     // The studio keeps a private editor per slot. Only the profile library is shared.
-    int cast_session_=-1,cast_model_=-1;
+    int cast_session_=-1,cast_model_=-1,cast_slot_=-1;
     wuwa_live_pose::FaceWeights cast_values_{};
     bool cast_changed_=false;
     inline static std::vector<std::wstring> profiles_;
@@ -697,9 +697,13 @@ private:
 
 public:
     void draw_inline(uint32_t language) {
+        cast_model_=-1;cast_slot_=-1;
         const auto status=destination_->read_status();
         sync(destination_->read_face_schema());
         draw_content(language,status,wuwa_live_settings::store.get().enabled&&status.host_ready&&status.in_world&&!status.faulted&&schema_.matches(status));
+    }
+    static bool has_live_morph(int model,size_t k){
+        return model>=0&&wuwa_live_preview::shapes[model][k].count>0;
     }
     bool bind_cast(int slot_session,int model,int role){
         using namespace wuwa_live_pose;
@@ -708,7 +712,7 @@ public:
             cast_model_=model;cast_session_=slot_session;
             schema_={};schema_.role=role;
             for(size_t k=0;k<cast_values_.size();++k)
-                if(wuwa_live_preview::shapes[model][k].count)schema_.channels.emplace_back(expressions[k]);
+                if(has_live_morph(model,k))schema_.channels.emplace_back(expressions[k]);
             channel_page_=card_page_=0;
             feedback_.clear();name_.fill(0);
         }
@@ -719,7 +723,7 @@ public:
         cast_values_={};
         for(size_t k=0;k<cast_values_.size();++k){
             auto it=edit_.values.find(expressions[k]);
-            if(it==edit_.values.end()||!wuwa_live_preview::shapes[cast_model_][k].count)continue;
+            if(it==edit_.values.end()||!has_live_morph(cast_model_,k))continue;
             float value=std::clamp(it->second*intensity_,0.f,1.35f);
             cast_values_[k]=value>0?value:-1.f;
         }
@@ -789,8 +793,10 @@ public:
 #ifdef WUWA_EMBEDDED_PREVIEW
         ,wuwa_live_preview::Viewport* preview=nullptr
 #endif
+        ,int actor_slot=-1
         ){
         using namespace wuwa_live_pose;
+        cast_slot_=actor_slot;
         const bool replace=bind_cast(slot_session,model,role);
         if(schema_.channels.empty()){
             ImGui::TextWrapped("%s",language==0?"这套模型没有可用的表情通道":"No expression channels on this model.");
@@ -809,7 +815,8 @@ public:
         cast_changed_=false;
 #ifdef WUWA_EMBEDDED_PREVIEW
         if(replace){built_tab_=-1;picker_tab_=0;}
-        if(!preview||!draw_picker(*preview,language==0))
+        const bool has_preview_shapes=model>=0&&model<int(std::size(wuwa_live_preview::shapes));
+        if(!preview||!has_preview_shapes||!draw_picker(*preview,language==0))
 #endif
             draw_content(language,status,true,studio);
         if(!cast_changed_)return false;
@@ -819,9 +826,74 @@ public:
         return true;
     }
 private:
+public:
+    static void draw_expr_fx_buttons(bool zh,int slot,wuwa_live_state::Bus& bus){
+        namespace ui=wuwa_live_ui;
+        struct Item {const char *zh,*en,*path;};
+        static constexpr Item common_bq[]{
+            {"爱心","Heart","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_BiaoQing_AiXin.DA_Fx_Group_BiaoQing_AiXin"},
+            {"发抖","Tremble","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_BiaoQing_Fadou.DA_Fx_Group_BiaoQing_Fadou"},
+            {"喝彩","Cheer","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_BiaoQing_Hecai.DA_Fx_Group_BiaoQing_Hecai"},
+            {"警觉","Alert","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_BiaoQing_Jingjue.DA_Fx_Group_BiaoQing_Jingjue"},
+            {"流汗","Sweat","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_BiaoQing_Liuhan.DA_Fx_Group_BiaoQing_Liuhan"},
+            {"生气","Angry","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_BiaoQing_Shengqi.DA_Fx_Group_BiaoQing_Shengqi"},
+            {"犯困","Sleep","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_BiaoQing_Sleep.DA_Fx_Group_BiaoQing_Sleep"},
+            {"疑惑","Confused","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_BiaoQing_Yihuo.DA_Fx_Group_BiaoQing_Yihuo"},
+        };
+        static constexpr Item common_npc[]{
+            {"爱心气泡","Heart bubble","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_AiXin.DA_Fx_Group_NPC_AiXin"},
+            {"灵感灯泡","Lightbulb","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_Deng.DA_Fx_Group_NPC_Deng"},
+            {"感叹号","Exclaim","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_GanTan.DA_Fx_Group_NPC_GanTan"},
+            {"惊讶","Surprised","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_JingYa.DA_Fx_Group_NPC_JingYa"},
+            {"冷汗","Cold sweat","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_LiuHan.DA_Fx_Group_NPC_LiuHan"},
+            {"怒气","Anger vein","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_ShengQi.DA_Fx_Group_NPC_ShengQi"},
+            {"思考","Thinking","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_SiKao.DA_Fx_Group_NPC_SiKao"},
+            {"问号","Question","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_WenHao.DA_Fx_Group_NPC_WenHao"},
+            {"无头绪","Clueless","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_WuTouXu.DA_Fx_Group_NPC_WuTouXu"},
+            {"无语","Speechless","/Game/Aki/Effect/EffectGroup/Common/BiaoQing/DA_Fx_Group_NPC_WuYu.DA_Fx_Group_NPC_WuYu"},
+        };
+        static constexpr Item extra_fx[]{
+            {"星光闪烁","Sparkle","/Game/Aki/Effect/EffectGroup/R2T1LuxierMd10011/DA_Fx_Group_Luxier_R1a_sp_Emoj.DA_Fx_Group_Luxier_R1a_sp_Emoj"},
+            {"心动光环","Heart ring","/Game/Aki/Effect/EffectGroup/R2T1LuxierMd10011/DA_Fx_Group_Luxier_R1a_sp_Emoj1.DA_Fx_Group_Luxier_R1a_sp_Emoj1"},
+            {"惊讶闪光","Shock flash","/Game/Aki/Effect/EffectGroup/R2T1LuoselaMd10011/DA_Fx_Group_S1A3_ZhenJingEmoj01.DA_Fx_Group_S1A3_ZhenJingEmoj01"},
+            {"震惊波纹","Shock ripple","/Game/Aki/Effect/EffectGroup/R2T1LuoselaMd10011/DA_Fx_Group_S1A3_ZhenJingEmoj02.DA_Fx_Group_S1A3_ZhenJingEmoj02"},
+            {"汗珠水滴","Water drops","/Game/Aki/Effect/EffectGroup/R2T1BulingMd10011/DA_Fx_Group_R1a_Biaoqing_S1a01_01.DA_Fx_Group_R1a_Biaoqing_S1a01_01"},
+            {"漫画符号组","Comic icons","/Game/Aki/Effect/EffectGroup/R2T1LuoselaMd10011/DA_Fx_Group_Biaoqing_01.DA_Fx_Group_Biaoqing_01"},
+            {"漫画波纹","Comic ripple","/Game/Aki/Effect/EffectGroup/R2T1XigelikaMd10011/DA_Fx_Group_S1A02_Emoji01.DA_Fx_Group_S1A02_Emoji01"},
+            {"星辉光晕","Star halo","/Game/Aki/Effect/EffectGroup/R2T1XigelikaMd10011/DA_Fx_Group_S1A02_Emoji02.DA_Fx_Group_S1A02_Emoji02"},
+        };
+        const std::string prefix="FX|"+std::to_string(slot)+"|";
+        auto draw_row=[&](const char* id,std::span<const Item> items,int cols){
+            const float gap=6.f;
+            const float w=(std::max)(48.f,(ImGui::GetContentRegionAvail().x-gap*(cols-1))/float(cols));
+            ImGui::PushID(id);
+            for(size_t i=0;i<items.size();++i){
+                if(i%size_t(cols))ImGui::SameLine(0,gap);
+                ImGui::PushID(static_cast<int>(i));
+                if(ImGui::Button(zh?items[i].zh:items[i].en,ImVec2(w,26)))
+                    bus.request_face(prefix+items[i].path);
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+        };
+        ImGui::PushID("expr_fx40_inline");
+        ImGui::Spacing();
+        const float avail=ImGui::GetContentRegionAvail().x;
+        const float stop_w=zh?68.f:56.f;
+        ui::line(zh?"头顶表情特效":"Head FX",12,true);
+        ImGui::SameLine(std::max(100.f,avail-stop_w+ImGui::GetCursorPosX()));
+        if(ImGui::Button(zh?"清除特效":"Clear",ImVec2(stop_w,22)))
+            bus.request_face(prefix+"STOP");
+        draw_row("bq",common_bq,4);
+        draw_row("npc",common_npc,4);
+        draw_row("ex",extra_fx,4);
+        ImGui::PopID();
+    }
+private:
     void draw_content(uint32_t language,const wuwa_live_state::RuntimeStatus& status,bool available,bool studio=false){
         const bool zh=language==0;
         ImGui::BeginDisabled(!available);
+        if(view_>3)view_=0;
         const char* names_zh[]{"表情库","五官","通道","我的组合"};
         const char* names_en[]{"Presets","Parts","Channels","Profiles"};
         const float width=ImGui::GetContentRegionAvail().x/4;
@@ -864,6 +936,7 @@ private:
         if(cast_model_<0){if(ImGui::Button(zh?"恢复自然":"Restore natural"))reset();ImGui::SameLine();}
         if(!studio&&ImGui::Button(zh?"跟随动作":"Follow animation"))reset();
         if(!studio&&!feedback_.empty())ImGui::TextWrapped("%s",feedback_.c_str());
+        if(cast_model_<0)draw_expr_fx_buttons(zh,-1,*destination_);
         ImGui::EndDisabled();
     }
 

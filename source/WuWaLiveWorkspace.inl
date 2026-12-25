@@ -4,6 +4,7 @@
         static constexpr int player_pages[]{1,2,5,4,3,0};
         if(page==6&&duo_mode_)page=5;
         if(page==6)enter_mmd();
+        else close_project_side_pane();
         cast_page_=page;
         duo_page_=page==6?0:player_pages[page];
         partner_picker_open_=false;
@@ -47,7 +48,7 @@
         if(d.scene.hand||parked_.active()||d.stage.active())return;
         if(d.enabled){d.enabled=false;d.update(true);}
         for(int slot=0;slot<wuwa_live_duo::max_guests;++slot){
-            if(!d.scene.slot_active(slot))continue;
+            if(!d.scene.slot_active(slot)||!wuwa_live_duo::owns_model(d.scene.slot_model(slot)))continue;
             const int model=d.scene.slot_model(slot);
             d.stage.assign(slot,model);
             auto& a=d.stage.actors[slot];
@@ -78,18 +79,19 @@
         }
         if(snapshot.hand){i=snapshot.lead;pair_other_=snapshot.reply;}
         const auto& a=snapshot.actors[i];
-        if(pair_other_==i||pair_other_<0||snapshot.actors[pair_other_].model<0){
+        constexpr int N=duo::ActorStage::max_actors;
+        if(pair_other_==i||pair_other_<0||pair_other_>=N||snapshot.actors[pair_other_].model<0){
             pair_other_=-1;
-            for(int k=0;k<4;++k)if(k!=i&&snapshot.actors[k].model>=0){pair_other_=k;break;}
+            for(int k=0;k<N;++k)if(k!=i&&snapshot.actors[k].model>=0){pair_other_=k;break;}
         }
         if(pair_other_<0){ui::muted(zh?"请再添加一名自由演员":"Add one more actor.");return;}
         const auto& lead=duo::roles[a.model];
         ImGui::Text(zh?"主动方 %d · %s   →   选择回应方":"Lead %d · %s   →   Partner",i+1,zh?lead.zh:lead.en);
         int n=0;
-        for(int k=0;k<4;++k)if(k!=i&&snapshot.actors[k].model>=0)++n;
+        for(int k=0;k<N;++k)if(k!=i&&snapshot.actors[k].model>=0)++n;
         ImGui::BeginDisabled(snapshot.hand!=0);
         bool first=true;
-        for(int k=0;k<4;++k)if(k!=i&&snapshot.actors[k].model>=0){
+        for(int k=0;k<N;++k)if(k!=i&&snapshot.actors[k].model>=0){
             if(!first)ImGui::SameLine(0,6);
             first=false;
             const auto& role=duo::roles[snapshot.actors[k].model];
@@ -205,7 +207,8 @@
 #if __has_include("WuWaLiveOral.hpp")
     bool vertex_tongue(int model,wuwa_live_pose::JointOffsets& values,bool zh){
         using namespace wuwa_live_pose;
-        if(model==23||!wuwa_live_preview::oralRanges[model].count)return false;
+        if(model<0||model==23||model>=int(std::size(wuwa_live_preview::oralRanges))||
+           model>=int(std::size(wuwa_live_preview::oralModels))||!wuwa_live_preview::oralRanges[model].count)return false;
         size_t mouth=0;
         while(mouth<values.face.size()&&std::string_view(expressions[mouth])!="M_O")++mouth;
         if(mouth==values.face.size()||!wuwa_live_preview::shapes[model][mouth].count)return false;
@@ -342,24 +345,26 @@
     void face_material_controls(const wuwa_live_duo::ActorStage::Actor& actor,int i,bool zh){
         namespace ui=wuwa_live_ui;
         int mask=actor.face_effects;
-        if(actor.model==23)return;
-        const float w=(ImGui::GetContentRegionAvail().x-12)/3;
         int length=actor.trail_length;
         bool motion=actor.trail_motion;
-        if(mask&4){
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(3,1));
-            ImGui::SetNextItemWidth(w*2);
-            ImGui::SliderInt("##length",&length,5,100,zh?"泪痕长度 %d%%":"Length %d%%",ImGuiSliderFlags_AlwaysClamp);
+        if(actor.model!=23){
+            const float w=(ImGui::GetContentRegionAvail().x-12)/3;
+            if(mask&4){
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(3,1));
+                ImGui::SetNextItemWidth(w*2);
+                ImGui::SliderInt("##length",&length,5,100,zh?"泪痕长度 %d%%":"Length %d%%",ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SameLine(0,6);
+                ImGui::Checkbox(zh?"动态":"Animate",&motion);
+                ImGui::PopStyleVar();
+            }else ui::line(zh?"面部效果":"Face effects");
+            if(ui::choice(zh?"脸红":"Blush",(mask&1)!=0,ImVec2(w,28)))mask^=1;
             ImGui::SameLine(0,6);
-            ImGui::Checkbox(zh?"动态":"Animate",&motion);
-            ImGui::PopStyleVar();
-        }else ui::line(zh?"面部效果":"Face effects");
-        if(ui::choice(zh?"脸红":"Blush",(mask&1)!=0,ImVec2(w,28)))mask^=1;
-        ImGui::SameLine(0,6);
-        if(ui::choice(zh?"含泪":"Watery eyes",(mask&2)!=0,ImVec2(w,28)))mask^=2;
-        ImGui::SameLine(0,6);
-        if(ui::choice(zh?"泪痕":"Tear trails",(mask&4)!=0,ImVec2(w,28)))mask^=4;
-        if(mask==actor.face_effects&&length==actor.trail_length&&motion==actor.trail_motion)return;
+            if(ui::choice(zh?"含泪":"Watery eyes",(mask&2)!=0,ImVec2(w,28)))mask^=2;
+            ImGui::SameLine(0,6);
+            if(ui::choice(zh?"泪痕":"Tear trails",(mask&4)!=0,ImVec2(w,28)))mask^=4;
+        }
+        wuwa_live_face::Editor::draw_expr_fx_buttons(zh,i,wuwa_live_state::bus);
+        if(actor.model==23||(mask==actor.face_effects&&length==actor.trail_length&&motion==actor.trail_motion))return;
         auto& d=wuwa_live_duo::desk;
         std::scoped_lock lock(d.mutex);
         auto& current=d.stage.actors[i];
@@ -391,7 +396,7 @@
 #ifdef WUWA_EMBEDDED_PREVIEW
             ,large?&viewport_:nullptr
 #endif
-            );
+            ,i);
 #ifdef WUWA_EMBEDDED_PREVIEW
         if(large)changed|=tongue_controls(a.model,adjusted,changed,lang==0);
 #endif
