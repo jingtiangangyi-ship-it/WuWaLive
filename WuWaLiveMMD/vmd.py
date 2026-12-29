@@ -1,4 +1,5 @@
 """Sample paired VMD control tracks in shared source units. No target bind offsets."""
+from functools import lru_cache
 import bisect, collections, math, struct, zipfile
 from pathlib import Path
 
@@ -7,7 +8,12 @@ def canonical(name):
     return name.translate(str.maketrans('０１２３４５６７８９ＩＫ','0123456789IK'))
 
 def curve(raw, channel, u):
-    x,y,z,w = [raw[channel+i]/127 for i in (0,4,8,12)]
+    return bezier_weight(raw[channel],raw[channel+4],raw[channel+8],raw[channel+12],u)
+
+# Authored tracks frequently share the same control points and key spacing.
+@lru_cache(maxsize=32768)
+def bezier_weight(x,y,z,w,u):
+    x,y,z,w=x/127,y/127,z/127,w/127
     if x == y and z == w:
         return u
     def cubic(a,b,t):
@@ -32,7 +38,7 @@ def sample(track,t):
     u=(t-a)/(b-a)
     if raw is None:
         return (p[0]+u*(q[0]-p[0]),)
-    pos=tuple(p[i]+curve(raw,i,u)*(q[i]-p[i]) for i in range(3))
+    pos=tuple(p[i] if p[i]==q[i] else p[i]+curve(raw,i,u)*(q[i]-p[i]) for i in range(3))
     r,s=p[3:],q[3:]
     dot=sum(x*y for x,y in zip(r,s))
     if dot<0:

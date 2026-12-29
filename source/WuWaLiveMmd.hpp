@@ -1,5 +1,7 @@
 #pragma once
+#include "WuWaLiveSharedState.hpp"
 #include "WuWaLiveStudioState.hpp"
+#include "WuWaLiveXpbdRebake.hpp"
 #include <Windows.h>
 #include <future>
 #include <chrono>
@@ -46,6 +48,7 @@ struct GroupRequest {
     int dancers()const{return model[1]<0?1:2;}
 };
 struct Request {
+    uint64_t studioTicket{};
     Task task{Task::Refresh};
     fs::path folder;
     std::string selection;
@@ -55,6 +58,7 @@ struct Request {
     int nativeMask{};
     int groupCount{0}; // 0 = legacy single-group fields; 1..6 = project actor/duet tasks
     std::array<GroupRequest,dance::max_cast> groups{};
+    std::shared_ptr<const wuwa_live_timeline::TimelineEdit> timelineEdit;
     bool current(const wuwa_live_duo::ActorStage& stage) const {
         if(groupCount>0){
             for(int g=0;g<groupCount&&g<dance::max_cast;++g){
@@ -76,6 +80,8 @@ struct Request {
     }
 };
 struct Result {
+    uint64_t studioTicket{};
+    std::weak_ptr<const dance::Ensemble> studioCast;
     Task task{};
     std::string error,picked;
     std::vector<dance::Entry> library;
@@ -177,6 +183,7 @@ inline CacheStats scan_cache_stats(){
         std::error_code dec;
         if(!it->is_directory(dec))continue;
         const auto album=it->path();
+        if(album.filename().wstring()==L"edits")continue;
         for(fs::directory_iterator sub(album,fs::directory_options::skip_permission_denied,dec),send;
             !dec&&sub!=send;sub.increment(dec)){
             std::error_code sec;
@@ -245,6 +252,7 @@ inline uint64_t clean_junk_cache(uint32_t& skippedLocked){
             std::error_code dec;
             if(!it->is_directory(dec))continue;
             const auto album=it->path();
+            if(album.filename().wstring()==L"edits")continue;
             for(fs::directory_iterator sub(album,fs::directory_options::skip_permission_denied,dec),send;
                 !dec&&sub!=send;sub.increment(dec)){
                 std::error_code sec;
@@ -276,6 +284,7 @@ inline uint64_t clean_recompute_cache(uint32_t& skippedLocked){
         std::error_code dec;
         if(!it->is_directory(dec))continue;
         const auto album=it->path();
+        if(album.filename().wstring()==L"edits")continue;
         // Always safe to clear current XPBD cloth cache & compiled Native39 body cache (re-bakes automatically).
         for(const auto* cdir:{L".fabric40xpbd6",L".native_body_cache"}){
             const auto dirPath=album/cdir;
@@ -573,6 +582,11 @@ class Service {
         }
         if(clip->nativeCount()<clip->sides()&&allHaveFabric&&!clip->fabric_path.empty()&&
            (clip->prior_fabric||clip->fabric[0].bones.empty())){
+            // A preceding group may have finished baking after this clip loaded.
+            if(clip->xpbd_fabric&&clip->reuse_fabric()){
+                result.cloth=cloth_mode(*clip);
+                return true;
+            }
             const bool useXpbd=clip->xpbd_fabric;
             const auto xroot=dance::xpbd_root();
             const auto exe=useXpbd?(xroot/L"xpbd_solver.exe"):(dance::directory.parent_path()/L"WuWaLiveMMD"/L"worker.exe");
@@ -664,7 +678,7 @@ class Service {
         if(!fs::is_regular_file(file)){result.error="missing";return false;}
         auto clip=std::make_shared<dance::Clip>();
         if(!clip->load(file,a,b,pair.view)){result.error="validation";return false;}
-        if(allowPlay){clip->prepare_floor();clip->prepare_gaze();}
+        if(allowPlay){clip->prepare_floor();clip->prepare_gaze();clip->scan_performance();}
         clip->nativeMask=allowPlay?gr.nativeMask:0;
         pg.clip=std::move(clip);
         pg.folder=result.folder;
@@ -677,6 +691,10 @@ class Service {
         result.task=req.task;
         result.folder=req.folder;
         if(req.task==Task::Pick){
+            struct PickerScope {
+                explicit PickerScope(bool external){wuwa_live_state::mmd_picker_open=external;}
+                ~PickerScope(){wuwa_live_state::mmd_picker_open=false;}
+            } pickerScope(req.selection.empty()||(req.selection.starts_with("track\n")&&req.selection.size()==7));
             helper(req.selection.empty()?"pick":req.selection,result);
             return result;
         }
@@ -816,7 +834,8 @@ class Service {
         if(!state.in_world||!state.host_ready||state.faulted||!wuwa_live_settings::store.get().enabled)return false;
         std::scoped_lock lock(desk.mutex);
         if(desk.enabled||!request.current(desk.stage))return false;
-        return desk.stage.play_mmd_ensemble(ens,request.lens);
+        dance::player.publish_timeline_edit(request.timelineEdit);
+        return desk.stage.play_mmd_ensemble(ens,request.lens,request.studioTicket!=0);
     }
     bool start(const std::shared_ptr<const dance::Clip>& clip){
         auto& desk=wuwa_live_duo::desk;
@@ -824,6 +843,7 @@ class Service {
         if(!state.in_world||!state.host_ready||state.faulted||!wuwa_live_settings::store.get().enabled)return false;
         std::scoped_lock lock(desk.mutex);
         if(desk.enabled||!request.current(desk.stage))return false;
+        dance::player.publish_timeline_edit(request.timelineEdit);
         if(request.groupCount==1){
             const auto& gr=request.groups[0];
             auto ens=std::make_shared<dance::Ensemble>();
@@ -870,7 +890,7 @@ public:
     }
     bool start_preview(){
         std::scoped_lock lock(guard,previewGuard);
-        if(!preview||!request.play||closing||!start(preview))return false;
+        if(!preview||request.studioTicket||!request.play||closing||!start(preview))return false;
         preview.reset();
         request.play=false;
         return true;
@@ -884,6 +904,7 @@ public:
         cancelNative=true;cancelBake=true;request.play=false;
     }
     void poll(){
+        rebake_poll_hook();
         if(!busy())return;
         std::unique_lock lock(guard,std::try_to_lock);
         if(!lock||!future.valid()||future.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
@@ -895,6 +916,8 @@ public:
         }catch(const std::bad_alloc&){
             result->error="memory";
         }
+        result->studioTicket=request.studioTicket;
+        if(request.studioTicket)result->studioCast=result->ensemble;
         if(request.play&&(result->ensemble||result->clip)&&!closing){
             const bool armed=!result->nativeTicket||wuwa_live_session::coordinator.armed(result->nativeTicket);
             result->started=armed&&(result->ensemble?start_ensemble(result->ensemble):start(result->clip));
@@ -910,6 +933,7 @@ public:
     }
     void shutdown(){
         closing=true;wuwa_live_session::coordinator.end();
+        rebake_shutdown_hook();
         std::scoped_lock lock(guard);
         if(future.valid()){
             future.wait();
@@ -918,7 +942,468 @@ public:
         preview.reset();
         phase_=Phase::Idle;
     }
-    void enable(){closing=false;}
+    void enable(){closing=false;rebake_enable_hook();}
+    static void rebake_poll_hook();
+    static void rebake_shutdown_hook();
+    static void rebake_enable_hook();
 };
 inline Service service;
+
+// Stage 3B: Dedicated asynchronous XPBD rebake task coordinator (Job Object, progress,
+// cancellation, project-generation & poseHash mismatch guards, and on-disk cache remount).
+struct RebakeRequest {
+    std::shared_ptr<const dance::Ensemble> ensemble;
+    uint64_t generation{};
+    std::shared_ptr<const wuwa_live_timeline::TimelineEdit> edit;
+    std::array<bool, dance::max_cast> mirrors{};
+    wuwa_live_native_bones::DuoPose::CastWorlds worlds{};
+    bool hasWorlds{};
+};
+
+struct RebakeSnapshot {
+    bool running{};
+    int progress{-1};
+    int groupDone{};
+    int groupTotal{};
+    uint64_t ticket{};
+    uint64_t lastCompletedTicket{};
+    std::string lastError;
+    bool lastApplied{};
+    bool lastStale{};
+};
+
+class RebakeService {
+    std::mutex guard;
+    std::future<void> future;
+    std::atomic<bool> running_{false}, cancel_{false}, closing_{false};
+    std::atomic<int> progress_{-1}, groupDone_{0}, groupTotal_{0};
+    std::atomic<uint64_t> seq_{0}, activeTicket_{0};
+    std::atomic<uint64_t> jobSeq_{0};
+
+    // Cached WXR1 solver capability probe (invalidated automatically if xpbd_solver.exe size/mtime changes).
+    std::mutex probeGuard;
+    bool probeValid_{false};
+    bool probeSupported_{false};
+    uint64_t probeSize_{0};
+    fs::file_time_type probeMtime_{};
+
+    struct PendingCommit {
+        bool ready{};
+        uint64_t ticket{};
+        RebakeRequest req;
+        std::array<wuwa_live_rebake::GroupPoseHash, dance::max_cast> keys{};
+        int keyCount{};
+        std::shared_ptr<dance::RebakeCache> built;
+        std::string error;
+    };
+    PendingCommit pending_{};
+    uint64_t lastCompletedTicket_{0};
+    std::string lastError_;
+    bool lastApplied_{false}, lastStale_{false};
+
+    DWORD run_solver(const fs::path& exe, const std::wstring& args, const fs::path& jobDir, int groupIdx, int groupCount) {
+        PROCESS_INFORMATION child{};
+        HANDLE jobObj = nullptr;
+        const auto home = dance::directory.parent_path() / L"WuWaLiveMMD";
+        if (!start_process(exe, args, home, child, &jobObj)) return ERROR_FILE_NOT_FOUND;
+        DWORD code = ERROR_CANCELLED;
+        while (!closing_.load(std::memory_order_acquire)) {
+            if (cancel_.load(std::memory_order_acquire)) {
+                if (jobObj) { CloseHandle(jobObj); jobObj = nullptr; }
+                TerminateProcess(child.hProcess, ERROR_CANCELLED);
+                WaitForSingleObject(child.hProcess, 1500);
+                code = ERROR_CANCELLED;
+                break;
+            }
+            const DWORD st = WaitForSingleObject(child.hProcess, 50);
+            if (st != WAIT_TIMEOUT) {
+                if (st == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &code);
+                break;
+            }
+            int pct = -1;
+            if (std::ifstream pf(jobDir / L"progress.txt"); pf >> pct) {
+                pct = std::clamp(pct, 0, 100);
+                const int overall = (groupIdx * 100 + pct) / (std::max)(1, groupCount);
+                progress_.store(std::clamp(overall, 0, 99), std::memory_order_relaxed);
+            }
+        }
+        if (closing_.load(std::memory_order_acquire)) {
+            if (jobObj) { CloseHandle(jobObj); jobObj = nullptr; }
+            TerminateProcess(child.hProcess, ERROR_CANCELLED);
+            WaitForSingleObject(child.hProcess, 1000);
+        }
+        if (jobObj) CloseHandle(jobObj);
+        CloseHandle(child.hProcess);
+        return code;
+    }
+
+    static void cleanup_dir(const fs::path& dir) noexcept {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+
+    static void cleanup_stray_tmp(const fs::path& fabricDir) noexcept {
+        std::error_code ec;
+        if (!fs::is_directory(fabricDir, ec)) return;
+        for (const auto& de : fs::directory_iterator(fabricDir, ec)) {
+            if (!ec && de.is_regular_file(ec) && de.path().extension() == L".tmp") {
+                std::error_code rec;
+                fs::remove(de.path(), rec);
+            }
+        }
+    }
+
+    void worker(uint64_t ticket, RebakeRequest req) {
+        PendingCommit out{};
+        out.ready = true;
+        out.ticket = ticket;
+        out.req = req;
+        auto built = std::make_shared<dance::RebakeCache>();
+        built->generation = req.generation;
+
+        const auto& ens = *req.ensemble;
+        const auto xroot = dance::xpbd_root();
+        const auto exe = xroot / L"xpbd_solver.exe";
+        const auto xpaDir = xroot / L"assets";
+        std::error_code ec;
+        if (!fs::is_regular_file(exe, ec)) {
+            out.error = "no_solver";
+        } else if (!solver_supports_wxr1()) {
+            out.error = "old_solver";
+        } else {
+            // Collect unique group indices in Ensemble
+            int groups[dance::max_cast]{};
+            int gCount = 0;
+            for (int k = 0; k < ens.count && k < dance::max_cast; ++k) {
+                const int g = ens.members[size_t(k)].groupIndex;
+                bool seen = false;
+                for (int i = 0; i < gCount; ++i) if (groups[i] == g) { seen = true; break; }
+                if (!seen) groups[gCount++] = g;
+            }
+            // Precompute keys and count groups actually requiring rebake/mount
+            struct PlanItem {
+                wuwa_live_rebake::GroupPoseHash key;
+                fs::path targetWfc;
+                bool needsBake{};
+            };
+            std::vector<PlanItem> plan;
+            int bakeTotal = 0;
+            for (int i = 0; i < gCount; ++i) {
+                const auto k = wuwa_live_rebake::compute_group_pose_hash(
+                    ens, groups[i], req.edit.get(), req.mirrors.data(), req.hasWorlds ? &req.worlds : nullptr);
+                if (!k.supported || !k.hasBodyDelta) continue;
+                const auto& clip = *ens.members[size_t(k.slots[0])].clip;
+                const fs::path wfc = wuwa_live_rebake::rebake_cache_path(clip.fabric_path, k.hash);
+                std::array<dance::SkirtBake, 2> existingTracks{};
+                const bool hitDisk = !wfc.empty() && fs::is_regular_file(wfc, ec) &&
+                                     wuwa_live_rebake::load_rebake_wfc4_file(wfc, clip, existingTracks);
+                if (hitDisk) {
+                    for (int s = 0; s < k.sideCount; ++s) {
+                        const int slot = k.slots[s];
+                        built->valid[size_t(slot)] = true;
+                        built->poseHash[size_t(slot)] = k.hash;
+                        built->mirrored[size_t(slot)] = req.mirrors[size_t(slot)];
+                        built->track[size_t(slot)] = std::move(existingTracks[size_t(s)]);
+                    }
+                    if (out.keyCount < dance::max_cast) out.keys[size_t(out.keyCount++)] = k;
+                } else {
+                    plan.push_back({k, wfc, true});
+                    ++bakeTotal;
+                }
+            }
+            groupTotal_.store(bakeTotal, std::memory_order_relaxed);
+            groupDone_.store(0, std::memory_order_relaxed);
+            progress_.store(bakeTotal > 0 ? 1 : 100, std::memory_order_relaxed);
+
+            const auto home = dance::directory.parent_path() / L"WuWaLiveMMD";
+            for (int bi = 0; bi < int(plan.size()); ++bi) {
+                if (cancel_.load(std::memory_order_acquire) || closing_.load(std::memory_order_acquire)) {
+                    out.error = "cancel";
+                    break;
+                }
+                const auto& item = plan[size_t(bi)];
+                const auto& k = item.key;
+                const auto& clip = *ens.members[size_t(k.slots[0])].clip;
+                const auto jid = L"rebake-" + std::to_wstring(
+                    uint64_t(std::chrono::system_clock::now().time_since_epoch().count()) + ((++jobSeq_) * 1000ull));
+                const auto jobDir = home / L"jobs" / jid;
+                if (!fs::create_directories(jobDir, ec)) {
+                    out.error = "job_dir";
+                    break;
+                }
+                const auto wxrPath = jobDir / L"rebake.wxr";
+                const auto progressFile = jobDir / L"progress.txt";
+                std::string exportErr;
+                const bool exported = wuwa_live_rebake::export_group_wxr1(
+                    ens, k.groupIndex, req.edit.get(), req.mirrors.data(),
+                    req.hasWorlds ? &req.worlds : nullptr, xpaDir, wxrPath, exportErr, &cancel_);
+                if (!exported) {
+                    cleanup_dir(jobDir);
+                    out.error = (cancel_.load() || closing_.load() || exportErr == "cancel") ? "cancel" : exportErr;
+                    break;
+                }
+                const int lead = k.models[0];
+                const int reply = k.sideCount == 2 ? k.models[1] : -1;
+                const std::wstring args = L"--native \"" + wxrPath.wstring() + L"\" " +
+                    std::to_wstring(lead) + L" " + std::to_wstring(reply) + L" -1 \"" +
+                    xpaDir.wstring() + L"\" \"" + item.targetWfc.wstring() + L"\" --progress \"" +
+                    progressFile.wstring() + L"\"";
+                const DWORD rc = run_solver(exe, args, jobDir, bi, bakeTotal);
+                cleanup_dir(jobDir);
+                if (rc != 0 || cancel_.load(std::memory_order_acquire) || closing_.load(std::memory_order_acquire)) {
+                    cleanup_stray_tmp(item.targetWfc.parent_path());
+                    out.error = (cancel_.load() || closing_.load() || rc == ERROR_CANCELLED) ? "cancel" : "solver_failed";
+                    break;
+                }
+                std::array<dance::SkirtBake, 2> tracks{};
+                if (!wuwa_live_rebake::load_rebake_wfc4_file(item.targetWfc, clip, tracks)) {
+                    out.error = "wfc4_verify_failed";
+                    break;
+                }
+                for (int s = 0; s < k.sideCount; ++s) {
+                    const int slot = k.slots[s];
+                    built->valid[size_t(slot)] = true;
+                    built->poseHash[size_t(slot)] = k.hash;
+                    built->mirrored[size_t(slot)] = req.mirrors[size_t(slot)];
+                    built->track[size_t(slot)] = std::move(tracks[size_t(s)]);
+                }
+                if (out.keyCount < dance::max_cast) out.keys[size_t(out.keyCount++)] = k;
+                groupDone_.store(bi + 1, std::memory_order_relaxed);
+                progress_.store(std::clamp(((bi + 1) * 100) / (std::max)(1, bakeTotal), 1, 99), std::memory_order_relaxed);
+            }
+        }
+        if (out.error.empty()) out.built = std::move(built);
+        {
+            std::scoped_lock lock(guard);
+            pending_ = std::move(out);
+        }
+        running_.store(false, std::memory_order_release);
+    }
+
+public:
+    bool running() const noexcept { return running_.load(std::memory_order_acquire); }
+
+    RebakeSnapshot snapshot() {
+        std::scoped_lock lock(guard);
+        return {
+            running_.load(std::memory_order_acquire),
+            progress_.load(std::memory_order_relaxed),
+            groupDone_.load(std::memory_order_relaxed),
+            groupTotal_.load(std::memory_order_relaxed),
+            activeTicket_.load(std::memory_order_relaxed),
+            lastCompletedTicket_,
+            lastError_,
+            lastApplied_,
+            lastStale_
+        };
+    }
+
+    // One-time cached probe verifying installed xpbd_solver.exe understands WXR1 task inputs.
+    bool solver_supports_wxr1() {
+        const auto exe = dance::xpbd_root() / L"xpbd_solver.exe";
+        std::error_code ec;
+        if (!fs::is_regular_file(exe, ec)) return false;
+        const uint64_t sz = fs::file_size(exe, ec);
+        const auto mt = fs::last_write_time(exe, ec);
+        if (ec) return false;
+        {
+            std::scoped_lock lock(probeGuard);
+            if (probeValid_ && probeSize_ == sz && probeMtime_ == mt) return probeSupported_;
+        }
+        bool supported = false;
+        const auto probeDir = fs::temp_directory_path(ec) /
+            (L"wuwa_wxr1_probe_" + std::to_wstring(GetCurrentProcessId()));
+        if (!ec && fs::create_directories(probeDir, ec)) {
+            const auto probeFile = probeDir / L"probe.wxr";
+            wuwa_live_wxr1::Wxr1Data w{};
+            w.frames = 2; w.sides = 1;
+            w.models[0] = 6;
+            w.counts[0] = wuwa_live_pose::detail_rigs[6].count;
+            w.basis[0][3] = 1.f;
+            w.roots[0].assign(size_t(w.frames) * 3u, 0.f);
+            w.quats[0].assign(size_t(w.frames) * size_t(w.counts[0]) * 4u, 0.f);
+            for (size_t i = 0; i < w.quats[0].size(); i += 4u) w.quats[0][i + 3u] = 1.f;
+            std::string werr;
+            if (wuwa_live_wxr1::write_wxr1(probeFile, w, werr)) {
+                PROCESS_INFORMATION child{};
+                HANDLE jobObj = nullptr;
+                const std::wstring args = L"--check-clip \"" + probeFile.wstring() + L"\" 6 -1 -1";
+                if (start_process(exe, args, probeDir, child, &jobObj)) {
+                    const DWORD ws = WaitForSingleObject(child.hProcess, 3000);
+                    DWORD code = 99;
+                    if (ws == WAIT_OBJECT_0 && GetExitCodeProcess(child.hProcess, &code)) supported = (code == 0);
+                    else TerminateProcess(child.hProcess, 1);
+                    if (jobObj) CloseHandle(jobObj);
+                    CloseHandle(child.hProcess);
+                }
+            }
+            cleanup_dir(probeDir);
+        }
+        {
+            std::scoped_lock lock(probeGuard);
+            probeValid_ = true;
+            probeSupported_ = supported;
+            probeSize_ = sz;
+            probeMtime_ = mt;
+        }
+        return supported;
+    }
+
+    // Fast synchronous remount of any already-baked on-disk edit_*.wfc matching current poseHash.
+    // Preserves non-edited groups on their base clip cache (never mutates Clip).
+    bool mount_matching_disk_caches(const dance::Ensemble& ens, uint64_t generation,
+                                    const wuwa_live_timeline::TimelineEdit* edit,
+                                    const bool mirrors[dance::max_cast],
+                                    const wuwa_live_native_bones::DuoPose::CastWorlds* worlds = nullptr) {
+        auto snap = std::make_shared<dance::RebakeCache>();
+        snap->generation = generation;
+        bool anyMounted = false;
+        int seenGroups[dance::max_cast]{};
+        int seenN = 0;
+        std::error_code ec;
+        for (int k = 0; k < ens.count && k < dance::max_cast; ++k) {
+            const int g = ens.members[size_t(k)].groupIndex;
+            bool seen = false;
+            for (int i = 0; i < seenN; ++i) if (seenGroups[i] == g) { seen = true; break; }
+            if (seen) continue;
+            seenGroups[seenN++] = g;
+            const auto gh = wuwa_live_rebake::compute_group_pose_hash(ens, g, edit, mirrors, worlds);
+            if (!gh.supported || !gh.hasBodyDelta) continue;
+            const auto& clip = *ens.members[size_t(gh.slots[0])].clip;
+            const fs::path wfc = wuwa_live_rebake::rebake_cache_path(clip.fabric_path, gh.hash);
+            if (wfc.empty() || !fs::is_regular_file(wfc, ec)) continue;
+            std::array<dance::SkirtBake, 2> tracks{};
+            if (!wuwa_live_rebake::load_rebake_wfc4_file(wfc, clip, tracks)) continue;
+            for (int s = 0; s < gh.sideCount; ++s) {
+                const int slot = gh.slots[s];
+                snap->valid[size_t(slot)] = true;
+                snap->poseHash[size_t(slot)] = gh.hash;
+                snap->mirrored[size_t(slot)] = mirrors ? mirrors[slot] : false;
+                snap->track[size_t(slot)] = std::move(tracks[size_t(s)]);
+            }
+            anyMounted = true;
+        }
+        dance::player.publish_rebake_cache(anyMounted ? snap : nullptr);
+        return anyMounted;
+    }
+
+    uint64_t start(RebakeRequest req) {
+        if (!req.ensemble || closing_.load(std::memory_order_acquire)) return 0;
+        std::scoped_lock lock(guard);
+        if (future.valid()) {
+            cancel_.store(true, std::memory_order_release);
+            if (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return 0;
+            future.get();
+        }
+        cancel_.store(false, std::memory_order_release);
+        pending_ = {};
+        lastError_.clear();
+        lastApplied_ = false;
+        lastStale_ = false;
+        progress_.store(0, std::memory_order_relaxed);
+        groupDone_.store(0, std::memory_order_relaxed);
+        groupTotal_.store(0, std::memory_order_relaxed);
+        const uint64_t ticket = ++seq_;
+        activeTicket_.store(ticket, std::memory_order_relaxed);
+        running_.store(true, std::memory_order_release);
+        try {
+            future = std::async(std::launch::async, [this, ticket, work = std::move(req)]() mutable {
+                worker(ticket, std::move(work));
+            });
+        } catch (const std::system_error&) {
+            running_.store(false, std::memory_order_release);
+            return 0;
+        }
+        return ticket;
+    }
+
+    void cancel() noexcept {
+        cancel_.store(true, std::memory_order_release);
+    }
+
+    // Safely validate and atomically hot-swap completed rebake cache ONLY when generation,
+    // ensemble identity, mirrors, and live poseHash STILL match (zero stale overwrite!).
+    void poll() {
+        std::unique_lock lock(guard, std::try_to_lock);
+        if (!lock || !future.valid() || future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+            return;
+        try { future.get(); } catch (...) {}
+        PendingCommit c = std::move(pending_);
+        pending_ = {};
+        if (!c.ready) return;
+        lastCompletedTicket_ = c.ticket;
+        lastError_ = c.error;
+        lastApplied_ = false;
+        lastStale_ = false;
+        if (!c.error.empty() || !c.built || cancel_.load(std::memory_order_acquire) || closing_.load(std::memory_order_acquire))
+            return;
+
+        // Verify live playback session still matches the rebake job's ensemble & generation!
+        const auto liveEns = dance::player.ensemble.load();
+        const uint64_t liveGen = dance::player.generation.load();
+        if (!liveEns || liveEns != c.req.ensemble || liveGen != c.req.generation) {
+            lastStale_ = true;
+            return;
+        }
+        const auto liveEdit = dance::player.timelineEdit.load(std::memory_order_acquire);
+        bool liveMirrors[dance::max_cast]{};
+        for (int k = 0; k < liveEns->count && k < dance::max_cast; ++k)
+            liveMirrors[k] = dance::player.mirror[size_t(k)].load();
+        wuwa_live_native_bones::DuoPose::CastWorlds liveWorlds{};
+        const bool hasLiveW = wuwa_live_native_bones::duo_pose.ensembleWorlds.read(liveWorlds) &&
+                              liveWorlds.generation == liveGen;
+
+        // Start from existing mounted RebakeCache (if same generation) so unrelated groups aren't lost
+        auto prev = dance::player.rebakeCache.load(std::memory_order_acquire);
+        auto next = std::make_shared<dance::RebakeCache>();
+        if (prev && prev->generation == liveGen) *next = *prev;
+        next->generation = liveGen;
+
+        bool anyFresh = false;
+        bool anyStale = false;
+        for (int i = 0; i < c.keyCount; ++i) {
+            const auto& bk = c.keys[size_t(i)];
+            const auto cur = wuwa_live_rebake::compute_group_pose_hash(
+                *liveEns, bk.groupIndex, liveEdit.get(), liveMirrors, hasLiveW ? &liveWorlds : (c.req.hasWorlds ? &c.req.worlds : nullptr));
+            if (cur.hasBodyDelta && cur.hash == bk.hash) {
+                for (int s = 0; s < bk.sideCount; ++s) {
+                    const int slot = bk.slots[s];
+                    next->valid[size_t(slot)] = true;
+                    next->poseHash[size_t(slot)] = bk.hash;
+                    next->mirrored[size_t(slot)] = liveMirrors[slot];
+                    next->track[size_t(slot)] = std::move(c.built->track[size_t(slot)]);
+                }
+                anyFresh = true;
+            } else {
+                anyStale = true;
+            }
+        }
+        lastStale_ = anyStale;
+        if (anyFresh) {
+            dance::player.publish_rebake_cache(std::move(next));
+            lastApplied_ = true;
+        }
+    }
+
+    void shutdown() {
+        closing_.store(true, std::memory_order_release);
+        cancel_.store(true, std::memory_order_release);
+        std::scoped_lock lock(guard);
+        if (future.valid()) {
+            future.wait();
+            future = {};
+        }
+        running_.store(false, std::memory_order_release);
+    }
+
+    void enable() noexcept {
+        closing_.store(false, std::memory_order_release);
+        cancel_.store(false, std::memory_order_release);
+    }
+};
+
+inline RebakeService rebakeService;
+inline void Service::rebake_poll_hook() { rebakeService.poll(); }
+inline void Service::rebake_shutdown_hook() { rebakeService.shutdown(); }
+inline void Service::rebake_enable_hook() { rebakeService.enable(); }
 } // namespace wuwa_live_mmd

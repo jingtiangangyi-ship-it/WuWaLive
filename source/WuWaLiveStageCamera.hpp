@@ -13,6 +13,7 @@
 //    - Optional Main Center (C-Pos) spotlight bias (Equal / Actor #1..#N) while keeping fair rotation across all teammates.
 
 #include "WuWaLivePoseMath.hpp"
+#include "WuWaLiveShotPlan.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -32,7 +33,7 @@ inline std::atomic<float> camOffsetX{0.f};        // -300..+300 cm screen-right 
 inline std::atomic<float> camOffsetY{0.f};        // -300..+300 cm stage-forward camera shift
 
 // Stage MV Director Controls
-inline std::atomic<int>  stageDirectorMode{0};    // 0=Off, 1=Fast MV Cuts, 2=Dynamic Orbit, 3=Focus Actor
+inline std::atomic<int>  stageDirectorMode{6};    // 0=Off, 1=Fast MV Cuts, 2=Dynamic Orbit, 3=Focus Actor, 4=Cinema, 5=Legacy dolly, 6=MMD
 inline std::atomic<int>  stageDirectorStyle{0};   // 0=燃向韩舞(Hype), 1=偶像甜美(Idol), 2=电影氛围(Cinema)
 inline std::atomic<int>  stageDirectorPace{0};    // 0=Audio Beat-Sync (auto song curve), 1=Hyper, 2=MV Standard
 inline std::atomic<int>  stageDirectorFocus{0};   // 0..5 actor index for Focus Actor mode
@@ -52,6 +53,8 @@ inline std::atomic<int>   opticsLetterbox{0};     // 0=Off, 1=2.05:1, 2=2.39:1
 inline std::atomic<bool>  opticsHideHud{false};
 inline std::atomic<float> opticsLiveFocusDist{220.f};
 inline std::atomic<float> stageCutFade{0.f};
+inline std::atomic<float> stageDefocus{0.f};
+inline std::atomic<bool> performanceActive{false};
 
 struct LiveActorFrame {
     wuwa_live_pose::V3 pelvis{};
@@ -259,6 +262,16 @@ class StageDirector {
     uint64_t gen_{0};
     double lastClock_{0.0};
     double shotElapsed_{0.0};
+    size_t lastCue_{};
+    struct MmdFrame {
+        wuwa_live_pose::V3 focus{};
+        float az{},el{},roll{},fov{},dist{};
+    } mvLast_,mvFrom_;
+    bool mvBlend_{};
+    float lastPlanTime_{-1},planBias_{},priorBias_{};
+    float filmFrom_{},filmTo_{},filmNear_{},filmNext_{},filmFocus_{};
+    int filmActor_{};
+    int filmShot_{};
     double shotBudget_{1.8};
     double orbitTime_{0.0};
     int lastMode_{0};
@@ -667,7 +680,7 @@ public:
         hasSmoothFloor_ = false;
         focusSpring_.reset();
         camSpring_.reset();
-        stageCutFade.store(0.f);
+        stageCutFade.store(0.f);stageDefocus.store(0.f);
     }
 
     // Evaluates Gimbal-Stabilized Smart MMD Stage Director v4 in UE world space.
@@ -675,17 +688,21 @@ public:
     void evaluate(uint64_t generation, double nowSec, bool paused,
                   const LiveActorFrame* actors, int count, float aspect,
                   const char* pcmData, size_t pcmBytes, int pcmRate, float musicTimeSec,
-                  float* out7, bool& outCut, float& outFocusDist) noexcept {
+                  float* out7, bool& outCut, float& outFocusDist,
+                  const cinematography::Plan* plan=nullptr, const cinematography::MmdSequence* mv=nullptr) noexcept {
         using namespace wuwa_live_pose;
         outCut = false;
-        stageCutFade.store(0.f);
-        const int mode  = std::clamp(stageDirectorMode.load(), 1, 3);
+        stageCutFade.store(0.f);stageDefocus.store(0.f);
+        const int mode  = std::clamp(stageDirectorMode.load(), 1, 6);
         const int style = std::clamp(stageDirectorStyle.load(), 0, 2);
         const int pace  = std::clamp(stageDirectorPace.load(), 0, 2);
         const int n     = std::clamp(count, 1, 6);
-        const float asp = std::clamp(aspect, 1.0f, 3.0f);
+        const int bars=opticsLetterbox.load();
+        const float asp = (std::max)(std::clamp(aspect,1.f,3.f),bars==2?2.39f:bars==1?2.05f:1.f);
 
-        song_.analyze(pcmData, pcmBytes, pcmRate);
+        const bool mmd=mode==6&&mv&&!mv->cues.empty();
+        const bool planned=mmd||(mode==4&&plan&&!plan->cues.empty());
+        if(!planned)song_.analyze(pcmData, pcmBytes, pcmRate);
         const float intensity = song_.section_intensity(musicTimeSec);
 
         // Fixed stage front anchor from Actor #1's true anatomical front
@@ -699,11 +716,12 @@ public:
         bool forceCut = false;
         if (gen_ != generation || lastMode_ != mode || lastClock_ <= 0.0) {
             gen_ = generation;
-            lastMode_ = mode;
+            lastMode_ = mode;lastPlanTime_=-1;planBias_=0;
             lastClock_ = nowSec;
             lastManualCut_ = manualSeq;
             rng_ = uint32_t(generation ^ 0x9e3779b9u) | 1u;
             orbitTime_ = 0.0;
+            filmFrom_=filmTo_=filmNear_=filmNext_=filmFocus_=0;filmShot_=filmActor_=0;
             beatKick_ = 0.f;
             lastBeatPunch_ = nowSec;
             hasPrevActor_.fill(false);
@@ -914,7 +932,53 @@ public:
         V3 explicitCamPos{};
         const float dutchScale = stageDutchRoll.load() ? (style == 0 ? 0.90f : (style == 1 ? 0.50f : 0.30f)) : 0.f;
 
-        if (mode == 2) {
+        float railOffset=0;
+        if(mmd){
+#include "WuWaLiveMmdCamera.inl"
+        }else if(planned){
+#include "WuWaLiveShotCamera.inl"
+        }else if(mode>=4){
+            // 4 steady master, 5 cinema dolly, 6 action-aware stage coverage.
+            const bool film=mode==5;
+            const float hold=film?7.5f:5.f;
+            float energy=0;
+            for(int i=0;i<n;++i)energy=(std::max)(energy,actorEnergy_[i]);
+            if(mode!=4&&!paused&&shotElapsed_>=hold&&
+               (forceCut||energy<115.f||(audioBeat&&energy<185.f)||shotElapsed_>hold+3.f)){
+                ++filmShot_;shotElapsed_=0;
+                filmFrom_=filmTo_;filmNear_=filmNext_;
+                const float side=filmShot_%3==1?1.f:filmShot_%3==2?-1.f:0.f;
+                filmTo_=side*(n==2?15.f:film?28.f:20.f);
+                filmNext_=(n==1||(n>2&&!film))&&filmShot_%2?1.f:0.f;
+                if(filmNext_>0){
+                    filmActor_=int(std::max_element(actorEnergy_.begin(),actorEnergy_.begin()+n)-actorEnergy_.begin());
+                    if(n>2)filmTo_=(filmActor_<(n/2)?-1.f:1.f)*12.f;
+                }
+            }
+            const float travel=(film?1.55f:.9f)+std::abs(filmTo_-filmFrom_)*.028f+std::abs(filmNear_-filmNext_)*.8f;
+            const float phase=std::clamp(float(shotElapsed_)/travel,0.f,1.f);
+            const float ease=phase*phase*(3-2*phase);
+            const float close=std::lerp(filmNear_,filmNext_,ease);
+            azDeg=std::lerp(filmFrom_,filmTo_,ease);
+            elevDeg=3.f+close*2.f;
+            baseHfov=mode==4?50.f:(film?41.f:49.f)-close*6.f;
+            const float angle=azDeg*.01745329252f;
+            const V3 axis=unit(stFront*std::cos(angle)+scrRight*std::sin(angle));
+            rawDist=solve_subset_framing(allIds,n,axis,baseHfov,.84f,desiredFocus);
+            if(close>0){
+                V3 bust{};
+                const int subject=std::clamp(filmActor_,0,n-1);
+                const float nearDist=solve_solo_framing(subject,0,baseHfov,false,bust);
+                desiredFocus=desiredFocus+(bust-desiredFocus)*close;
+                rawDist=std::lerp(rawDist,nearDist,close);
+            }
+            if(film){
+                rawDist*=1.f+.035f*std::cos(float(orbitTime_)*.56f);
+                if(filmShot_>0&&opticsDofEnabled.load())stageDefocus.store(.24f*std::sin(phase*3.14159265f));
+                stageCutFade.store(paused?0.f:std::clamp(1.f-musicTimeSec/.55f,0.f,1.f));
+            }
+            isSoloShot=n==1;
+        }else if (mode == 2) {
             // Dynamic Smooth Orbit (Steadicam front-hemisphere sweep, ALL 1..N centered, zero jitter)
             const float spd = 0.68f + 0.26f * intensity;
             const float w = float(orbitTime_) * spd;
@@ -1203,12 +1267,12 @@ public:
             smoothDist_ = rawDist;
             hasSmoothDist_ = true;
         } else {
-            const double tauD = intentionalFastZoom ? 0.10 : 0.42;
+            const double tauD = mmd?.065:planned?.13:intentionalFastZoom ? 0.10 : 0.42;
             smoothDist_ += (rawDist - smoothDist_) * float(1.0 - std::exp(-dt / tauD));
         }
 
         // Critically-damped 2nd-order spring for focus tracking (silky smooth, zero overshoot, kills async 60/120Hz jitter!)
-        const float focusOmega = isSoloShot ? 11.0f : 8.0f;
+        const float focusOmega = mmd?21.f:isSoloShot ? 11.0f : 8.0f;
         const V3 smoothedFocus = focusSpring_.step(desiredFocus, float(dt), focusOmega);
 
         // Apply live user Large-Stage framing overrides (zoom / FOV / height / X-Y shift)
@@ -1233,11 +1297,12 @@ public:
                           + V3{0.f, 0.f, finalDist * std::sin(elRad) + manualDz};
         }
 
-        const float minSafeZ = floorZ + (manualDz < 0.f ? 22.f : 88.f);
+        desiredCamPos=desiredCamPos+scrRight*railOffset;
+        const float minSafeZ = floorZ + (manualDz < 0.f||planned ? 22.f : 88.f);
         desiredCamPos.z = (std::max)(minSafeZ, desiredCamPos.z);
 
         // Gimbal-stabilized camera position spring (fast enough for crisp whip-pans, silky enough to kill all micro-jitter!)
-        const float camOmega = (mode == 1 && currentMove_ == MoveWhipPanCut) ? 22.0f : 13.5f;
+        const float camOmega = mmd?25.f:(mode == 1 && currentMove_ == MoveWhipPanCut) ? 22.0f : 13.5f;
         V3 camPos = camSpring_.step(desiredCamPos, float(dt), camOmega);
         camPos.z = (std::max)(minSafeZ, camPos.z);
 
@@ -1260,6 +1325,15 @@ public:
         // Exact live focus distance to tracked actor's real head for razor-sharp UE4 DOF!
         const V3 focusPt = isSoloShot ? actors[focusActor].head : V3{liveCenter.x, liveCenter.y, (floorZ + topZ) * 0.5f + 22.f};
         outFocusDist = std::clamp(length(focusPt - camPos), 45.f, 1500.f);
+        if(mode>=4){
+            if(n>1||planned){
+                const float target=std::clamp(length(lookTarget-camPos),45.f,1500.f);
+                outFocusDist=target;
+            }
+            if(filmFocus_<=0)filmFocus_=outFocusDist;
+            filmFocus_+=float(1-std::exp(-dt/.18))*(outFocusDist-filmFocus_);
+            outFocusDist=filmFocus_;
+        }
     }
 };
 

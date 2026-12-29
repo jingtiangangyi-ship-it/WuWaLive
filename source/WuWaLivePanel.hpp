@@ -12,7 +12,7 @@
 #include "WuWaLiveMmd.hpp"
 #include <iomanip>
 #ifdef WUWA_EMBEDDED_PREVIEW
-#include "WuWaLiveViewport.hpp"
+#include "WuWaLiveStageViewport.hpp"
 #endif
 #endif
 #include <algorithm>
@@ -610,9 +610,13 @@ public:
     float preferred_content_height() const { return compact_content_height_; }
 #ifdef WUWA_EMBEDDED_PREVIEW
     wuwa_live_preview::Viewport viewport_;
+    std::unique_ptr<wuwa_live_preview::StageViewport> timeline_;
+    uint64_t studioSerial_{},studioPending_{};
+    #include "WuWaLiveTimelinePanel.inl"
 #endif
     float preferred_content_width() const {
 #ifdef WUWA_EMBEDDED_PREVIEW
+        if(timeline_)return float(timeline_->layout);
         if(viewport_.open)return studio_size_==3?940.f:studio_size_==0?960.f:studio_size_==1?1180.f:1440.f;
 #endif
         const bool mmd_side=actor_mode_&&cast_page_==6&&project_side_open();
@@ -1221,6 +1225,10 @@ public:
         auto values=wuwa_live_settings::store.get();const uint32_t lang=values.language==1?1u:0u;const bool zh=lang==0;
         const auto status=wuwa_live_state::bus.read_status();auto& bus=wuwa_live_state::bus;
 #ifdef WUWA_EMBEDDED_PREVIEW
+        if(timeline_){
+            if(draw_timeline(zh))return;
+            close_timeline();
+        }
         if(viewport_.open){
             auto& d=wuwa_live_duo::desk;
             wuwa_live_duo::ActorStage::Actor actor;
@@ -1261,6 +1269,8 @@ public:
         const float header_avail=ImGui::GetContentRegionAvail().x;
         const auto hdr_origin=ImGui::GetCursorScreenPos();
         const bool studio=actor_mode_||duo_mode_;
+        const float controls_x=hdr_origin.x+header_avail-(studio?241.f:174.f);
+        ImGui::PushClipRect(hdr_origin,ImVec2(controls_x-6,hdr_origin.y+44),true);
         if(studio){
             ImGui::TextUnformatted(actor_mode_&&cast_page_==6?(zh?"MMD 项目":"MMD projects"):(zh?"创作工作室":"Studio"));
             ui::muted(duo_mode_?(zh?"玩家与搭档 · 0.42.0-mmd.39":"Player · 0.42.0-mmd.39"):(zh?"自由演员 · 0.42.0-mmd.39":"Cast · 0.42.0-mmd.39"));
@@ -1275,7 +1285,15 @@ public:
             ui::muted(zh?"单人模式":"Solo");
             ImGui::EndGroup();
         }
-        ImGui::SetCursorScreenPos(ImVec2(hdr_origin.x+header_avail-(studio?188.f:121.f),hdr_origin.y+3));
+        ImGui::PopClipRect();
+        ImGui::SetCursorScreenPos(ImVec2(controls_x,hdr_origin.y+3));
+        if(ui::choice(zh?"EN":"中文",false,ImVec2(48,30))){
+            values.language=zh?1:0;
+            wuwa_live_settings::store.set(values);
+            wuwa_live_settings::store.save();
+        }
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"切换语言 / English":"Language / 简体中文");
+        ImGui::SameLine(0,5);
         ImGui::BeginDisabled(cast_active||paired||parked_.active());
         if(ui::choice(zh?"单人":"Solo",!studio,ImVec2(56,30))){
             actor_mode_=duo_mode_=false;cast_large_=false;partner_picker_open_=false;close_project_side_pane();
@@ -1394,12 +1412,6 @@ public:
             if(changed){wuwa_live_settings::store.set(values);wuwa_live_settings::store.save();}
         }else{
             bool changed=false;
-            if(ui::section("##interface_settings")){
-                ui::line(zh?"界面":"Interface");ui::line("语言 / Language",15);ImGui::SameLine();
-                ImGui::SetCursorPosX(ImGui::GetWindowWidth()-ImGui::GetStyle().WindowPadding.x-180);
-                if(ui::choice("简体中文",values.language==0,ImVec2(90,32))){values.language=0;changed=true;}ImGui::SameLine(0,5);
-                if(ui::choice("English",values.language==1,ImVec2(85,32))){values.language=1;changed=true;}
-            }ui::end_section();
             if(ui::section("##shared_library")){
                 ui::line(zh?"收藏与分享":"Library and sharing");
                 ImGui::TextWrapped("%s",zh?"个人文件在 Win64/WuWaLive/Library/My。分享时将 My 的副本改为作者名，放在对方 My 旁边。":"Copy Win64/WuWaLive/Library/My, rename the copy after the creator and place it beside My.");

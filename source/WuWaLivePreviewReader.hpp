@@ -16,6 +16,7 @@
 
 namespace wuwa_live_preview {
 void run_raster();
+bool model_supports_tongue(int model) noexcept;
 inline volatile LONG wake_raster{};
 inline void notify_raster(){
     InterlockedExchange(&wake_raster,1);
@@ -32,6 +33,20 @@ struct Request {
     explicit Request(int id):model(id){}
 };
 inline std::atomic<std::shared_ptr<Request>> pending;
+// Only the F11 thread submits stage requests. The existing loader consumes one
+// at a time. Weak queue entries cannot keep a closed project alive.
+inline std::array<std::atomic<std::weak_ptr<Request>>,6> stageQueue;
+struct StagePool {
+    std::array<std::shared_ptr<Request>,6> slots{};
+    std::shared_ptr<Request> acquire(int slot,int model){
+        for(const auto& item:slots)
+            if(item&&item->model==model)return slots[slot]=item;
+        auto item=std::make_shared<Request>(model);
+        slots[slot]=item;
+        stageQueue[slot].store(item);
+        return item;
+    }
+};
 using Receive=int(__cdecl*)(void*,const unsigned char*,int);
 using ReadFileFn=int(*)(const char*,Receive,void*);
 inline bool has_layout(int model){
@@ -177,6 +192,10 @@ struct Loader {
         if(active&&active.use_count()==1){queue.select(nullptr);active.reset();}
         if(!active){
             active=pending.exchange(nullptr);
+            if(!active)for(auto& entry:stageQueue){
+                active=entry.exchange({}).lock();
+                if(active)break;
+            }
             if(!active||active.use_count()==1){active.reset();return;}
             started=GetTickCount64();slowest=0;
             layout=resource(active->model);

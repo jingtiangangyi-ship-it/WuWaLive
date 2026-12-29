@@ -10,6 +10,7 @@ struct Grip {
     float reach{},press{},freeHand{};
 };
 struct Frame : carry::Frame {
+    uint64_t stageSample{};
     int kind{};
     World world[2]{};
     Grip grip[2][2]{};

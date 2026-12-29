@@ -1,9 +1,7 @@
 #pragma once
 #include "WuWaLivePreviewReader.hpp"
-#if __has_include("WuWaLiveOral.hpp")
 #include "WuWaLiveOral.hpp"
 #include "WuWaLiveTongueMesh.hpp"
-#endif
 #include "WuWaLiveCrossSoftPhysics.hpp"
 #include <vector>
 #include <cstring>
@@ -32,6 +30,7 @@ struct Viewport {
     std::vector<unsigned> hit;
     int displayedWidth{},displayedHeight{};
     bool present();
+    bool pump_portraits();
     struct Bone { int parent; V3 position; Q rotation; V3 scale; };
     struct Vertex { V3 point,normal; V2 uv; float bone[4],weight[4]; };
     struct Section { unsigned start,count,texels[512*512]; };
@@ -352,7 +351,6 @@ struct Viewport {
             lastTongue=tongue;
             lastExpression=expression;
             shaped.clear();
-#if __has_include("WuWaLiveOral.hpp")
             if(tongue[0]&&request->model<int(std::size(oralRanges))){
                 shaped.resize(size);
                 for(unsigned i=0;i<size;++i)shaped[i]=vertices[i].point;
@@ -365,7 +363,6 @@ struct Viewport {
                         V3{d.rx,d.ry,d.rz}*(tongue[4]*.01f))*reach;
                 }
             }
-#endif
             for(size_t k=0;k<expression.size();++k)if(expression[k]>0){
                 if(shaped.empty()){
                     shaped.resize(size);
@@ -506,5 +503,25 @@ inline bool Viewport::present(){
         notify_raster();
     }
     return displayedWidth==width&&displayedHeight==height&&shown.solo==solo;
+}
+// Lightweight portrait-only scheduler for Timeline 3D face thumbnail picker:
+// renders 112x112 CPU FaceCards on the background worker without triggering a main-viewport raster.
+inline bool Viewport::pump_portraits(){
+    if(!request)return false;
+    if(!raster){
+        raster=std::make_shared<Raster>();
+        raster->worker.request=request;
+        if(raster->worker.poll()!=1){raster.reset();return false;}
+    }
+    bool pendingPortrait=false;
+    {
+        std::scoped_lock lock(raster->mutex);
+        pendingPortrait=bool(raster->portrait)&&!raster->portraitBusy;
+    }
+    if(pendingPortrait){
+        raster_pending.store(raster);
+        notify_raster();
+    }
+    return true;
 }
 }

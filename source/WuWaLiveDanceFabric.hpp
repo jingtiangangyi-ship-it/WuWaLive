@@ -31,9 +31,15 @@ struct LiveFabric {
         }
     }
 
-    template<class Frame>
+    struct NoPostMagnet { void operator()(Transform*) const noexcept {} };
+
+    template<class Frame, class PostMagnetFn = NoPostMagnet>
     const char* apply(const Clip& clip, const Frame& frame, int side, Transform* local, bool enabled,
-                      bool ownStage = false, bool allowCache = true) {
+                      bool ownStage = false, bool allowCache = true,
+                      const wuwa_live_timeline::TimelineEdit* edit = nullptr,
+                      int myActorSlot = -1, int peerActorSlot = -1,
+                      const float* myContactSuppress = nullptr, const float* peerContactSuppress = nullptr,
+                      PostMagnetFn&& postMagnet = PostMagnetFn{}) {
         const int model = side ? clip.reply : clip.lead;
         const int other = side ? clip.lead : clip.reply;
         const int count = clip.parts[side].count;
@@ -65,6 +71,16 @@ struct LiveFabric {
             // Previously passing {world[side], world[side]} broke side=1 whenever world[0] != world[1]
             // (leaving side=1 hand IK firing <7% and shifting side=1 partner cloth SDFs!).
             if (clip.apply(frame, 1 - side, sampled, peer.count, false, ownStage)) {
+                if (edit && peerActorSlot >= 0) {
+                    const auto peerEp = wuwa_live_timeline::eval_actor_pose(edit, peerActorSlot, frame.time);
+                    if (peerEp.active) {
+                        const auto& pw = frame.world[1 - side];
+                        const auto& porigin = ownStage ? pw : frame.world[0];
+                        const Q pstage = porigin.rotation * (ownStage ? peer.basis : clip.parts[0].basis);
+                        const Q pstageToComp = unit(inverse(pw.rotation) * pstage);
+                        wuwa_live_timeline::apply_pose_to_local(sampled, peer.count, detail_rigs[other].mapped.data(), peerEp, pstageToComp);
+                    }
+                }
                 component(sampled, partner, other, peer.count);
                 const auto& src = frame.world[1 - side];
                 const auto& dst = frame.world[side];
@@ -84,10 +100,31 @@ struct LiveFabric {
             component(local, world, model, count);
             const auto* my_par = fabric_parents + fabric_starts[model];
             const float hand_fade = smooth_weight((frame.time - .22f) / .20f) * smooth_weight((clip.duration() - frame.time - .22f) / .20f);
+            float myAllow[2]{1.f, 1.f}, peerAllow[2]{1.f, 1.f};
+            if (edit) {
+                if (myActorSlot >= 0) {
+                    const auto meEp = wuwa_live_timeline::eval_actor_pose(edit, myActorSlot, frame.time);
+                    const float c0 = myContactSuppress ? myContactSuppress[0] : 0.f;
+                    const float c1 = myContactSuppress ? myContactSuppress[1] : 0.f;
+                    myAllow[0] = meEp.magnetEnabled[0] ? std::clamp(1.f - (std::max)(meEp.handManualWeight[0], c0), 0.f, 1.f) : 0.f;
+                    myAllow[1] = meEp.magnetEnabled[1] ? std::clamp(1.f - (std::max)(meEp.handManualWeight[1], c1), 0.f, 1.f) : 0.f;
+                }
+                if (peerActorSlot >= 0) {
+                    const auto peEp = wuwa_live_timeline::eval_actor_pose(edit, peerActorSlot, frame.time);
+                    const float c0 = peerContactSuppress ? peerContactSuppress[0] : 0.f;
+                    const float c1 = peerContactSuppress ? peerContactSuppress[1] : 0.f;
+                    peerAllow[0] = peEp.magnetEnabled[0] ? std::clamp(1.f - (std::max)(peEp.handManualWeight[0], c0), 0.f, 1.f) : 0.f;
+                    peerAllow[1] = peEp.magnetEnabled[1] ? std::clamp(1.f - (std::max)(peEp.handManualWeight[1], c1), 0.f, 1.f) : 0.f;
+                }
+            }
             wuwa_live_hand_contact::apply(
                 local, world, model, count, my_par, detail_rigs[model].mapped.data(),
-                partner, other, peer.count, detail_rigs[other].mapped.data(), hand_fade);
+                partner, other, peer.count, detail_rigs[other].mapped.data(), hand_fade,
+                {}, edit ? myAllow : nullptr, edit ? peerAllow : nullptr);
         }
+
+        // 2) Stage 1C explicit Contact Lock solver runs after remaining passive magnet and before cloth simulation.
+        postMagnet(local);
 
         if (!run_cloth || fade <= 0.f) {
             identity = -1;
@@ -95,8 +132,23 @@ struct LiveFabric {
             return !enabled?"off":clip.cloth_baked?"embedded":run_cloth?"fade":"unsupported";
         }
 
-        const auto& track=clip.fabric[side];
-        if(allowCache && !track.bones.empty()){
+        const auto rebakeSnap = player.rebakeCache.load(std::memory_order_acquire);
+        const bool wantMirrored = !allowCache;
+        const SkirtBake* useTrack = nullptr;
+        const char* cacheTag = nullptr;
+        if (rebakeSnap && myActorSlot >= 0 && myActorSlot < max_cast &&
+            rebakeSnap->valid[size_t(myActorSlot)] &&
+            (rebakeSnap->generation == 0 || rebakeSnap->generation == frame.generation) &&
+            rebakeSnap->mirrored[size_t(myActorSlot)] == wantMirrored &&
+            !rebakeSnap->track[size_t(myActorSlot)].bones.empty()) {
+            useTrack = &rebakeSnap->track[size_t(myActorSlot)];
+            cacheTag = "cache40xpbd_edit";
+        } else if (allowCache && !clip.fabric[side].bones.empty()) {
+            useTrack = &clip.fabric[side];
+            cacheTag = nullptr;
+        }
+        if (useTrack) {
+            const auto& track = *useTrack;
             const auto t=clip.sample(frame.time);
             const auto width=track.bones.size();
             const bool has_deltas=track.is_wfc4 && track.deltas.size()==track.values.size();
@@ -113,7 +165,7 @@ struct LiveFabric {
                     local[bone].rotation=q_cache;
                 }
             }
-            return has_deltas?"cache40xpbd":"cache31";
+            return cacheTag ? cacheTag : (has_deltas ? "cache40xpbd" : "cache31");
         }
 
         const float elapsed = frame.time - previous;

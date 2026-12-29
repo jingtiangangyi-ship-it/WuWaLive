@@ -14,6 +14,7 @@
 #include "WuWaLiveClothSdf.hpp"
 #include "WuWaLiveVmdCamera.hpp"
 #include "WuWaLiveStageCamera.hpp"
+#include "WuWaLiveTimelineEval.hpp"
 
 namespace wuwa_live_dance {
 using namespace wuwa_live_pose;
@@ -84,6 +85,9 @@ inline int resolvePhysics(int choice,int model){
     return choice==Automatic?outfits[model]:choice;
 }
 struct Clip {
+    cinematography::Rhythm rhythm;
+    std::vector<cinematography::Mark> motion[2];
+    void scan_performance();
     int nativeMask{};
     int nativeSide(int index)const{return nativeMask==2?1:index;}
     int nativeCount()const{return (nativeMask&1)+((nativeMask>>1)&1);}
@@ -146,10 +150,14 @@ struct Clip {
     int sides()const{return reply<0?1:2;}
     bool prior_fabric{},layered_fabric{},xpbd_fabric{};
     bool read_fabric(const fs::path& previous={});
+    bool reuse_fabric();
     std::vector<int> fabric_bones(int side,bool includeExtras)const;
     static uint64_t checksum(const SkirtBake* tracks,int sides,unsigned char fitted);
 
+    // Decoded tracks are immutable during playback. Timeline edits have a separate hash.
+    std::string decodedMotionKey;
     std::string skirt_name()const{
+        if(!decodedMotionKey.empty())return decodedMotionKey;
         // Fingerprint both decoded motion tracks, including bind offsets.
         uint64_t id=14695981039346656037ull;
         auto mix=[&](const void* ptr,size_t bytes){
@@ -434,6 +442,8 @@ struct Clip {
         }
         skirts[0]={};skirts[1]={};
         fabric[0]={};fabric[1]={};
+        decodedMotionKey.clear();
+        decodedMotionKey=skirt_name();
         fabric_path.clear();fitted_sides=0;prior_fabric=layered_fabric=xpbd_fabric=false;
         if(!cloth_baked){
             const auto key=fs::path(skirt_name()).replace_extension(".wfc");
@@ -529,6 +539,27 @@ struct Clip {
         };
         if(j==i+1&&(neighbor_ok(i-1,i)||neighbor_ok(j,j+1)))return false;
         return true;
+    }
+    bool shot_bounds(float time,float& lo,float& hi)const{
+        if(camera.empty())return false;
+        lo=0.f;hi=duration();
+        bool found=false;
+        auto boundary=[&](float at){
+            if(at<=0.f||at>duration())return false;
+            found=true;
+            if(at<=time+1e-5f){lo=at;return false;}
+            // Span ends are inclusive, the next shot owns its first sample.
+            hi=at-.0005f;
+            return true;
+        };
+        if(vmd_cam.valid){
+            for(size_t k=1;k<vmd_cam.keys.size();++k)
+                if(vmd_cam.cut_before[k]&&boundary(float(vmd_cam.keys[k].frame)/30.f))break;
+        }else{
+            for(int k=1;k<int(camera.size());++k)
+                if(is_camera_cut(k-1,k)&&boundary(float(k)/60.f))break;
+        }
+        return found&&lo<=time&&time<=hi;
     }
     bool is_cut_transition(float prev_time,float cur_time)const{
         if(camera.empty())return true;
@@ -1217,9 +1248,60 @@ struct Ensemble {
         return n;
     }
 };
+#include "WuWaLiveShotAnalysis.inl"
+#include "WuWaLiveMmdCuts.inl"
+struct LiveStageCamera {
+    wuwa_live_timeline::StageCameraPose base{};
+    bool hasBase{};
+    uint64_t generation{};
+    float eye[3]{300.f, 0.f, 125.f};
+    float dir[3]{-1.f, 0.f, 0.f};
+    float pitch{}, yaw{180.f}, roll{}, hfov{60.f}, focusDist{300.f};
+    uint8_t source{}; // 0=none, 1=free, 2=vmd, 3=director, 4=timeline, 5=pov
+    bool valid{};
+};
+struct RebakeCache {
+    uint64_t generation{};
+    std::array<uint64_t,max_cast> poseHash{};
+    std::array<bool,max_cast> valid{};
+    std::array<bool,max_cast> mirrored{};
+    std::array<SkirtBake,max_cast> track{};
+};
 struct Player {
     std::atomic<std::shared_ptr<const Clip>> active;
     std::atomic<std::shared_ptr<const Ensemble>> ensemble;
+    std::atomic<std::shared_ptr<const wuwa_live_timeline::TimelineEdit>> timelineEdit;
+    std::atomic<uint64_t> timelineEditVer{1};
+    std::atomic<std::shared_ptr<const RebakeCache>> rebakeCache;
+    std::atomic<uint64_t> rebakeCacheVer{1};
+    std::atomic<uint32_t> liveCamSeq{0};
+    LiveStageCamera liveCamData{};
+    void publish_rebake_cache(std::shared_ptr<const RebakeCache> snap){
+        rebakeCache.store(std::move(snap),std::memory_order_release);
+        rebakeCacheVer.fetch_add(1,std::memory_order_release);
+    }
+    void publish_live_stage_camera(const LiveStageCamera& cam) noexcept {
+        const uint32_t s = liveCamSeq.load(std::memory_order_relaxed);
+        liveCamSeq.store(s + 1u, std::memory_order_release);
+        liveCamData = cam;
+        liveCamSeq.store(s + 2u, std::memory_order_release);
+    }
+    bool read_live_stage_camera(LiveStageCamera& out) const noexcept {
+        for (int tries = 0; tries < 4; ++tries) {
+            const uint32_t s0 = liveCamSeq.load(std::memory_order_acquire);
+            if (s0 & 1u) continue;
+            const LiveStageCamera copy = liveCamData;
+            const uint32_t s1 = liveCamSeq.load(std::memory_order_acquire);
+            if (s0 == s1) { out = copy; return copy.valid; }
+        }
+        return false;
+    }
+    std::shared_ptr<const wuwa_live_timeline::TimelineEdit> publish_timeline_edit(
+        std::shared_ptr<const wuwa_live_timeline::TimelineEdit> snap){
+        auto prev=timelineEdit.exchange(std::move(snap),std::memory_order_acq_rel);
+        timelineEditVer.fetch_add(1,std::memory_order_release);
+        return prev;
+    }
     std::atomic<float> povFov{86};
     std::atomic<bool> recenter{},hideSpectator{true};
     std::atomic<float> time{},seek{-1},tempo{1},volume{.65f},audio_delay{},loop_from{},loop_to{-1};
@@ -1229,10 +1311,14 @@ struct Player {
     std::atomic<bool> mirror[max_cast]{};
     std::atomic<uint64_t> tick{},generation{};
     float previous{};
-    void start_ensemble(std::shared_ptr<const Ensemble> ens){
+    std::atomic<std::shared_ptr<const cinematography::Programs>> shotPlan;
+    void start_ensemble(std::shared_ptr<const Ensemble> ens,std::shared_ptr<const cinematography::Programs> plan={}){
+        shotPlan.store(std::move(plan));
         for(auto& trim:heightTrim)trim=0.f;
         for(auto& route:appliedPhysics)route=nullptr;
-        time=0;seek=-1;tick=0;generation=0;paused=false;sound_error=false;recenter=false;
+        publish_rebake_cache(nullptr);
+        publish_live_stage_camera(LiveStageCamera{});
+        performanceActive=false;time=0;seek=-1;tick=0;generation=0;paused=false;sound_error=false;recenter=false;
         loop_from=0;loop_to=-1;audio_delay=0;
         auto primary=ens?(ens->primaryClip?ens->primaryClip:ens->members[0].clip):std::shared_ptr<const Clip>{};
         ensemble.store(std::move(ens));
@@ -1251,7 +1337,7 @@ struct Player {
         }
         start_ensemble(std::move(ens));
     }
-    void stop(){wuwa_live_session::coordinator.end();active.store(nullptr);ensemble.store(nullptr);tick=0;}
+    void stop(){shotPlan.store(nullptr);performanceActive=false;stageCutFade=0;stageDefocus=0;wuwa_live_session::coordinator.end();active.store(nullptr);ensemble.store(nullptr);publish_timeline_edit(nullptr);publish_rebake_cache(nullptr);publish_live_stage_camera(LiveStageCamera{});tick=0;}
     bool advance(float clock,float duration,uint64_t now){
         if(wuwa_live_session::coordinator.state()==wuwa_live_session::Phase::Starting){
             previous=clock;tick=0;return true;
@@ -1265,11 +1351,11 @@ struct Player {
         const float to=repeat?loop_to.load():-1.f;
         const float end=to>from?to:duration;
         if(playing&&value>=end){
-            if(!repeat||end<=from){tick=0;return false;}
+            if(!repeat||end<=from){performanceActive=false;tick=0;return false;}
             value=from+std::fmod(value-from,end-from);
         }
         value=std::clamp(value,0.f,duration);
-        time.store(value);tick.store(now);return true;
+        time.store(value);tick.store(now);performanceActive=true;return true;
     }
 };
 inline Player player;

@@ -1,3 +1,32 @@
+template<class Bone>
+inline bool matches_fabric_bones(const std::vector<Bone>& xb,const bool (&seen)[max_bones]){
+    const int bn=static_cast<int>(xb.size());
+    // Match the solver's radial brim supports, which remain in body layer 0.
+    int children[max_bones]{};
+    bool flex[max_bones]{};
+    for(int j=0;j<bn;++j){
+        const int parent=xb[j].p;
+        if(parent>=j)return false;
+        if(parent>=0&&xb[parent].k==xb[j].k)++children[parent];
+    }
+    for(int j=0;j<bn;++j){
+        const int head=xb[j].p;
+        if(xb[j].k||head<0||children[j]<4||xb[j].x[2]<xb[head].x[2]+6.f)continue;
+        bool hasHair=false;
+        int spokes=0;
+        for(int h=0;h<bn;++h){
+            if(xb[h].k==4&&xb[h].p==head)hasHair=true;
+            if(xb[h].k||xb[h].p!=j||!children[h])continue;
+            const float dx=xb[h].x[0]-xb[j].x[0],dy=xb[h].x[1]-xb[j].x[1];
+            if(xb[h].x[2]-xb[j].x[2]<-3.f&&dx*dx+dy*dy>36.f)++spokes;
+        }
+        if(hasHair&&spokes==children[j])
+            for(int h=j+1;h<bn;++h)if(!xb[h].k&&xb[h].p==j)flex[h]=true;
+    }
+    for(int j=0;j<bn;++j)if(seen[j]!=(xb[j].k!=0||flex[j]))return false;
+    return true;
+}
+
 inline constexpr std::pair<int,int> extra_layers[]={
 #include "WuWaLiveDanceExtras.inl"
 };
@@ -36,13 +65,32 @@ inline uint64_t Clip::checksum(const SkirtBake* tracks,int count,unsigned char f
     }
     return hash;
 }
+inline bool Clip::reuse_fabric(){
+    // Keep the destination album's path for edits. Only share immutable base
+    // tracks keyed by both decoded bodies, in the same solver generation.
+    if(read_fabric())return true;
+    const auto cache=fabric_path.parent_path();
+    const auto album=cache.parent_path();
+    std::error_code ec;
+    fs::directory_iterator it(album.parent_path(),ec),end;
+    for(;!ec&&it!=end;it.increment(ec)){
+        const auto& other=it->path();
+        if(other==album||!other.filename().wstring().starts_with(L"MMD-"))continue;
+        std::error_code err;
+        const auto file=other/cache.filename()/fabric_path.filename();
+        if(fs::is_regular_file(file,err)&&read_fabric(file))return true;
+    }
+    return false;
+}
 inline bool Clip::read_fabric(const fs::path& previous){
     const auto target=previous.empty()?fabric_path:previous;
     std::ifstream in(target,std::ios::binary);
     if(!in)return false;
     char magic[4]{};
     if(!in.read(magic,4))return false;
-    if(previous.empty()&&std::memcmp(magic,"WFC4",4)==0){
+    const bool shared=!previous.empty()&&previous.parent_path().filename()==L".fabric40xpbd6";
+    if(shared&&(previous.filename()!=fabric_path.filename()||std::memcmp(magic,"WFC4",4)!=0))return false;
+    if((previous.empty()||shared)&&std::memcmp(magic,"WFC4",4)==0){
         in.seekg(0,std::ios::end);
         const auto sz=in.tellg();
         if(sz<24||sz>(512ll<<20))return false;
@@ -77,7 +125,7 @@ inline bool Clip::read_fabric(const fs::path& previous){
             track.bones.resize(size_t(bone_count));
             std::memcpy(track.bones.data(),buf.data()+off,ids_bytes);
             off+=ids_bytes;
-            bool seen[512]{};
+            bool seen[max_bones]{};
             for(int b:track.bones){
                 if(b<=0||b>=parts[side].count||seen[b])return false;
                 seen[b]=true;
@@ -110,9 +158,7 @@ inline bool Clip::read_fabric(const fs::path& previous){
                     std::vector<XpaBone> xb(static_cast<size_t>(xh[2]));
                     if(xf.read(reinterpret_cast<char*>(xb.data()),std::streamsize(xb.size()*sizeof(XpaBone)))){
                         const int bn=xh[2];
-                        int xpa_dyn=0;
-                        for(int j=0;j<bn;++j)if(xb[static_cast<size_t>(j)].k!=0)++xpa_dyn;
-                        if(xpa_dyn!=bone_count)return false; // XPA asset layer classification updated -> auto-rebake!
+                        if(!matches_fabric_bones(xb,seen))return false;
                         std::vector<float> sp(static_cast<size_t>(bn),0.f);
                         auto vlen=[](const float a[3]){return std::sqrt(a[0]*a[0]+a[1]*a[1]+a[2]*a[2]);};
                         for(int j=bn-1;j>=0;--j){

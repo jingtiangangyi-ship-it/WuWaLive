@@ -1,4 +1,4 @@
-﻿    struct MmdPanel {
+    struct MmdPanel {
         std::shared_ptr<const wuwa_live_mmd::Result> last,library;
         wuwa_live_mmd::Files source;
         std::filesystem::path album;
@@ -36,7 +36,7 @@
         int dancers{1},body[2]{0,-1},face[2]{-1,-1},lip[2]{-1,-1},gaze[2]{-1,-1},camera{-1},audio{-1},lens{1};
         bool mirror[2]{};
         int placementMode{}; // 0 = auto, 1 = own stage positions, 2 = shared paired origin
-        bool advanced{},fineTune{},autoPlay{},editing{};
+        bool advanced{},fineTune{},autoPlay{},editing{},studioPreparing{};
         int requested{},pendingTrack{-1},editSide{},cameraSide{},audioSide{};
         std::array<std::string,12> changes{};
         bool resolved_own_stage()const{
@@ -46,7 +46,7 @@
             const auto data=tracks();
             auto eff=[&](int k){return mmd_filename(changes[k].empty()?data[k]:changes[k]=="-"?"":changes[k]);};
             const auto t0=eff(0),t1=eff(1);
-            if(!t0.empty()&&!t1.empty()&&t0==t1)return true;
+            if(!t0.empty()&&(t1.empty()||t0==t1))return true;
             if(!selected()&&!changes[0].empty()&&!changes[1].empty())return true;
             return false;
         }
@@ -94,7 +94,7 @@
             requested=0;
             editing=dancers==2&&source.bodies.size()==1;
             body[0]=0;
-            body[1]=source.bodies.size()>1?1:(dancers==2&&!source.bodies.empty()?0:-1);
+            body[1]=source.bodies.size()>1?1:-1;
             camera=source.cameras.size()==1?0:-1;
             audio=source.sounds.size()==1?0:-1;
             const auto picked=mmd_filename(files.path);
@@ -107,14 +107,14 @@
             face[1]=dancers==2&&body[1]==body[0]?face[0]:-1;
             lip[1]=dancers==2&&body[1]==body[0]?lip[0]:-1;
             gaze[1]=dancers==2&&body[1]==body[0]?gaze[0]:-1;
-            placementMode=0;
+            if(dancers<2)placementMode=0;
         }
         bool sync(int groupActors=1){
             auto& service=wuwa_live_mmd::service;
             service.poll();
             auto result=service.latest_result();
             if(!result||result==last)return false;
-            last=result;autoPlay=false;
+            last=result;autoPlay=false;studioPreparing=false;
             if(pendingTrack>=0){
                 bool updated=false;
                 if(!result->picked.empty()){changes[pendingTrack]=result->picked;updated=true;}
@@ -148,8 +148,8 @@
         }
         void submit(wuwa_live_mmd::Request req){
             error.clear();
-            autoPlay=req.play;
-            if(!wuwa_live_mmd::service.submit(std::move(req))){error="busy";autoPlay=false;}
+            autoPlay=req.play;studioPreparing=req.studioTicket!=0;
+            if(!wuwa_live_mmd::service.submit(std::move(req))){error="busy";autoPlay=false;studioPreparing=false;}
         }
     } mmd_;
 
@@ -189,7 +189,7 @@
         using Phase=wuwa_live_mmd::Phase;
         switch(phase){
         case Phase::Library:return zh?"正在读取舞库":"Reading library";
-        case Phase::Dialog:return zh?"请在系统文件窗口选择 ZIP 或 VMD（选完按 F11 返回）":"Select a file in Windows dialog";
+        case Phase::Dialog:return zh?"正在选择或检查文件":"Select a file in Windows dialog";
         case Phase::Inspect:return zh?"正在识别动作和音轨":"Reading tracks";
         case Phase::Audio:return zh?"正在转换音乐":"Decoding audio";
         case Phase::Motion:return zh?"正在适配演员骨架":"Retargeting motion";
@@ -458,6 +458,28 @@
         return true;
     }
 
+    bool follows_lead(const MmdPanel& gm,int si,int actorIdx)const{
+        if(actorIdx==0||!gm.changes[si].empty()||!group_tracks(gm)[si].empty())return false;
+        const auto& lead=group_==0?mmd_:projects_[project_].groups[0];
+        return lead.changes[0]!="-"&&(!lead.changes[0].empty()||!group_tracks(lead)[0].empty());
+    }
+
+    // Use a temporary group: saving the project must not freeze a follower to today's lead.
+    MmdPanel inherited_motion(const MmdPanel& gm,int si,const MmdPanel& lead)const{
+        auto result=lead;
+        result.slots[si]=gm.slots[si];
+        result.mirror[si]=gm.mirror[si];
+        result.dancers=si+1;
+        copy_lead_to_group_side(lead,result,si);
+        const auto tracks=group_tracks(gm);
+        const auto own=resolve_actor_media(gm,si,false);
+        for(int k:{4,6,8}){
+            if(!gm.changes[k+si].empty())result.changes[k+si]=gm.changes[k+si];
+            else if(!tracks[k+si].empty())result.changes[k+si]=k==4?own.face:k==6?own.lip:own.gaze;
+        }
+        return result;
+    }
+
     bool project_uses_paired_duet(const MmdProject& p)const{
         if(p.count!=2)return false;
         const auto& g0=(group_==0)?mmd_:p.groups[0];
@@ -466,21 +488,27 @@
         return g0.source.empty()&&e0&&!e0->imported&&e0->dancers==2;
     }
 
-    void mmd_prepare_project(const wuwa_live_duo::ActorStage& stage,bool play){
+    void mmd_prepare_project(const wuwa_live_duo::ActorStage& stage,bool play,uint64_t studioTicket=0){
         namespace mm=wuwa_live_mmd;
         remember_group();
+        playingProject_=project_;
         const auto& p=projects_[project_];
         const bool pairedDuet=project_uses_paired_duet(p);
         wuwa_live_dance::player.keepStagePlacement.store(pairedDuet?false:(p.count>=2));
         for(int k=0;k<wuwa_live_dance::max_cast;++k)wuwa_live_dance::player.mirror[k].store(false);
         mm::Request req;
         req.play=play;
+        req.studioTicket=studioTicket;
         req.lens=(std::min)(mmd_.lens,p.count+1);
+        if(!p.edit.empty())req.timelineEdit=std::make_shared<const wuwa_live_timeline::TimelineEdit>(p.edit);
         const bool nativeReady=mm::native_package_ready();
         if(pairedDuet){
             const auto& g0=(group_==0)?mmd_:p.groups[0];
             req.groupCount=1;
-            if(!fill_paired_duet_request(g0,stage,nativeReady,req.groups[0]))return;
+            if(follows_lead(g0,1,1)){
+                const auto pair=inherited_motion(g0,1,g0);
+                if(!fill_paired_duet_request(pair,stage,nativeReady,req.groups[0]))return;
+            }else if(!fill_paired_duet_request(g0,stage,nativeReady,req.groups[0]))return;
             wuwa_live_dance::player.mirror[0].store(g0.mirror[0]);
             wuwa_live_dance::player.mirror[1].store(g0.mirror[1]);
             req.task=req.groups[0].task;
@@ -505,7 +533,10 @@
         for(int i=0;i<p.count;++i){
             const int gi=i/2,si=i%2;
             const auto& gm=(gi==group_)?mmd_:p.groups[gi];
-            if(!fill_solo_actor_request(gm,i,si,p.count,leadMedia,stage,nativeReady,req.groups[i]))return;
+            if(follows_lead(gm,si,i)){
+                const auto inherited=inherited_motion(gm,si,g0);
+                if(!fill_solo_actor_request(inherited,i,si,p.count,leadMedia,stage,nativeReady,req.groups[i]))return;
+            }else if(!fill_solo_actor_request(gm,i,si,p.count,leadMedia,stage,nativeReady,req.groups[i]))return;
             wuwa_live_dance::player.mirror[i].store(gm.mirror[si]);
         }
         req.folder=req.groups[0].folder;
@@ -576,15 +607,9 @@
                 if(ui::choice(pl,current==k+2,{povW,25.f}))setLens(k+2);
             }
         }
-        const int dirMode=std::clamp(wuwa_live_dance::stageDirectorMode.load(),0,3);
+        const int dirMode=std::clamp(wuwa_live_dance::stageDirectorMode.load(),0,6);
         if(dirMode!=0){
-            const int st=std::clamp(wuwa_live_dance::stageDirectorStyle.load(),0,2);
-            const char* mvTxt=st==0?(zh?"导播 · 燃向韩舞":"MV · Hype")
-                             :st==1?(zh?"导播 · 偶像甜美":"MV · Idol")
-                                    :(zh?"导播 · 电影氛围":"MV · Cinema");
-            const char* dirText=dirMode==1?mvTxt
-                               :dirMode==2?(zh?"舞台导播 · 动感环绕":"Stage Director · Fast Orbit")
-                                          :(zh?"舞台导播 · 锁拍单人":"Stage Director · Focus Actor");
+            const char* dirText=dirMode==6?(zh?"MMD 运镜":"MMD"):dirMode==4?(zh?"电影运镜":"Cinema"):(zh?"固定跟拍":"Follow");
             if(ui::choice(dirText,true,{width-64.f,27.f})){
                 projectSidePane_=ProjectSidePane::Camera;
             }
@@ -661,55 +686,22 @@
         if(ui::choice(zh?"完成":"Done",false,{56.f,26.f})){ImGui::PopID();close_project_side_pane();return;}
 
         // 1. Smart Beat-Synced MMD Stage Director v4 (gimbal-smooth, 19 moves, occlusion-aware multi-actor)
-        ui::muted(zh?"舞台智能导播（稳定器防抖 · 19招 · 自动绕障）":"Smart MV Director (gimbal-smooth · 19 moves · clear sightline)");
-        const int dirMode=std::clamp(wuwa_live_dance::stageDirectorMode.load(),0,3);
-        const char* dirLabels[4]{zh?"关闭":"Off",zh?"快剪 MV":"Fast MV",zh?"动感环绕":"Fast Orbit",zh?"锁拍单人":"Focus"};
-        for(int k=0;k<4;++k){
-            if(k==1||k==3)ImGui::SameLine(0,4);
-            char db[32]{};std::snprintf(db,sizeof(db),"%s##dm%d",dirLabels[k],k);
-            if(ui::choice(db,dirMode==k,{half,26.f}))wuwa_live_dance::stageDirectorMode=k;
+        ui::muted(zh?"自动运镜 · 选择风格":"Auto camera");
+        const int dirMode=std::clamp(wuwa_live_dance::stageDirectorMode.load(),0,6);
+        for(int k:{6,4,0,3}){
+            if(k==4||k==3)ImGui::SameLine(0,4);
+            const char* label=k==6?(zh?"MMD 运镜":"MMD"):k==4?(zh?"电影运镜":"Cinema"):k==3?(zh?"固定跟拍":"Follow"):(zh?"原始镜头":"Original");
+            if(ui::choice(label,dirMode==k,{half,26.f})){
+                mmd_.lens=1;
+                if(clip&&wuwa_live_dance::player.active.load().get()==clip)
+                    wuwa_live_duo::set_mmd_lens(1);
+                wuwa_live_dance::stageDirectorMode=k;
+            }
         }
-        if(dirMode==1){
-            const int st=std::clamp(wuwa_live_dance::stageDirectorStyle.load(),0,2);
-            const char* stLabels[3]{zh?"燃向韩舞":"Hype",zh?"偶像甜美":"Idol",zh?"电影氛围":"Cinema"};
-            for(int k=0;k<3;++k){
-                if(k)ImGui::SameLine(0,4);
-                char sb[28]{};std::snprintf(sb,sizeof(sb),"%s##ds%d",stLabels[k],k);
-                if(ui::choice(sb,st==k,{third,24.f}))wuwa_live_dance::stageDirectorStyle=k;
-            }
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"燃向韩舞：三连切+扫身+甩镜+大广角低仰+绕背；偶像甜美：清爽正脸+小分队+扫人；电影氛围：长焦压缩+过肩景深+希区柯克变焦。":"Hype: staccato 3-cuts, tilt-up, whip pan & wide low; Idol: bright closeups, subgroup & lineup; Cinema: telephoto OTS & dolly zoom.");
-            const int pace=std::clamp(wuwa_live_dance::stageDirectorPace.load(),0,2);
-            const char* pLabels[3]{zh?"鼓点卡点":"Beat Sync",zh?"高燃快切":"Hyper",zh?"标准 MV":"MV Std"};
-            for(int k=0;k<3;++k){
-                if(k)ImGui::SameLine(0,4);
-                char pb[28]{};std::snprintf(pb,sizeof(pb),"%s##dp%d",pLabels[k],k);
-                if(ui::choice(pb,pace==k,{third,23.f}))wuwa_live_dance::stageDirectorPace=k;
-            }
-            if(actorCount>=2){
-                int mainC=wuwa_live_dance::stageDirectorMainC.load();
-                if(mainC>=actorCount){mainC=-1;wuwa_live_dance::stageDirectorMainC=-1;}
-                const int cols=actorCount+1;
-                const float cw=(w-3.f*float(cols-1))/float(cols);
-                if(ui::choice(zh?"均分##mc":"Auto##mc",mainC<0,{cw,22.f}))wuwa_live_dance::stageDirectorMainC=-1;
-                for(int k=0;k<actorCount;++k){
-                    ImGui::SameLine(0,3);
-                    char mb[24]{};
-                    if(actorCount<=4)std::snprintf(mb,sizeof(mb),zh?"%dC##mc%d":"C%d##mc%d",k+1,k);
-                    else std::snprintf(mb,sizeof(mb),"%d##mc%d",k+1,k);
-                    if(ui::choice(mb,mainC==k,{cw,22.f}))wuwa_live_dance::stageDirectorMainC=k;
-                }
-                if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"指定舞台主 C 位（约占 45% 单人特写高光，其他队友仍轮流上镜）；选「均分」则全自动按动作活跃度轮切。":"Pin a main Center spotlight (~45% solo focus while teammates still rotate); Auto rotates fairly by motion energy.");
-            }
-            const bool dutch=wuwa_live_dance::stageDutchRoll.load();
-            if(ui::choice(dutch?(zh?"荷兰角 · 开":"Dutch · On"):(zh?"荷兰角 · 关":"Dutch · Off"),dutch,{half,23.f}))
-                wuwa_live_dance::stageDutchRoll=!dutch;
-            ImGui::SameLine(0,4);
-            if(ui::choice(zh?"立刻切镜":"Cut now",false,{half,23.f}))
-                wuwa_live_dance::stageManualCutSeq.fetch_add(1);
-        }else if(dirMode==2){
-            const bool dutch=wuwa_live_dance::stageDutchRoll.load();
-            if(ui::choice(dutch?(zh?"动感斜倾 · 开":"Dutch roll · On"):(zh?"动感斜倾 · 关":"Dutch roll · Off"),dutch,{w,23.f}))
-                wuwa_live_dance::stageDutchRoll=!dutch;
+        if(dirMode==6){
+            ui::muted(zh?"跟随动作 · 节奏推拉与切镜":"Dance tracking and beat accents");
+        }else if(dirMode==4){
+            ui::muted(zh?"长镜头 · 平滑衔接":"Long takes and smooth transitions");
         }else if(dirMode==3){
             int focus=std::clamp(wuwa_live_dance::stageDirectorFocus.load(),0,actorCount-1);
             const float bw=(w-4.f*float(actorCount-1))/float(actorCount);
@@ -822,7 +814,7 @@
 
         // 3. Native UE4 Movie Optics (applies across ALL camera modes: Free / Track / Director / POV / Studio)
         ImGui::Separator();
-        ui::muted(zh?"电影光学（原生 UE4 · 全镜头生效）":"Movie optics (UE4 native · all lenses)");
+        ui::muted(zh?"演出画面 · 停止自动恢复":"Performance optics / restore on stop");
         const bool isOrig=!wuwa_live_dance::stage_optics_any_postprocess()&&wuwa_live_dance::opticsLetterbox.load()==0;
         const bool isSoft=wuwa_live_dance::opticsDofEnabled.load()&&wuwa_live_dance::opticsLetterbox.load()==1&&std::abs(wuwa_live_dance::opticsFstop.load()-2.0f)<0.15f;
         const bool isMoody=wuwa_live_dance::opticsDofEnabled.load()&&wuwa_live_dance::opticsLetterbox.load()==2&&std::abs(wuwa_live_dance::opticsFstop.load()-1.35f)<0.15f;
@@ -832,6 +824,11 @@
         ImGui::SameLine(0,4);
         if(ui::choice(zh?"暗调舞台":"Stage",isMoody,{third,25.f}))wuwa_live_dance::apply_optics_preset(2);
 
+        if(ui::choice(zh?"梦幻柔光":"Dream",false,{w,23.f})){
+            wuwa_live_dance::apply_optics_preset(1);
+            wuwa_live_dance::opticsBloom=1.12f;wuwa_live_dance::opticsFstop=2.5f;
+            wuwa_live_dance::opticsVignette=.12f;
+        }
         const int lb=std::clamp(wuwa_live_dance::opticsLetterbox.load(),0,2);
         const char* lbLabels[3]{zh?"黑边 · 关":"Bars Off","2.05:1","2.39:1"};
         for(int k=0;k<3;++k){
@@ -1278,8 +1275,9 @@
             if(phase!=mm::Phase::Dialog)
                 ImGui::ProgressBar(progress>=0?progress*.01f:-float(ImGui::GetTime()+1.0),{-1,8},"");
             if(m.autoPlay){
-                ui::muted(zh?"完成后自动播放，可收起 F11。":"Starts when ready. You can close F11.");
-                const bool canPrev=phase==mm::Phase::Fabric&&ready&&mm::service.can_preview(stage);
+                if(m.studioPreparing)ui::muted(zh?"准备完成后在 00:00 暂停并打开工作台。":"Studio will open paused at 00:00.");
+                else ui::muted(zh?"完成后自动播放，可收起 F11。":"Starts when ready. You can close F11.");
+                const bool canPrev=!m.studioPreparing&&phase==mm::Phase::Fabric&&ready&&mm::service.can_preview(stage);
                 if(phase!=mm::Phase::Dialog){
                     const float abortW=74.f;
                     const float restW=w-abortW-6.f;
@@ -1335,6 +1333,10 @@
                 }
             }else{
                 mmd_transport_body(stage,*clip,zh);
+#ifdef WUWA_EMBEDDED_PREVIEW
+                if(liveEns&&stage.hand!=3&&ui::choice(zh?"3D 精修工作台":"3D Studio",false,{w,30.f}))
+                    enter_timeline(liveEns);
+#endif
             }
         }else{
             if(!m.error.empty()){
@@ -1365,7 +1367,7 @@
                 const auto gData=group_tracks(gm);
                 const auto* ge=group_entry(gm);
                 const bool hasTr=gm.changes[si]!="-"&&(!gm.changes[si].empty()||!gData[si].empty());
-                if(!hasTr){
+                if(!hasTr&&!follows_lead(gm,si,i)){
                     if(missTrackIdx<0)missTrackIdx=i;
                     allTracks=false;
                 }
@@ -1408,6 +1410,15 @@
                 else std::snprintf(playText,sizeof(playText),"%s",zh?"准备并播放":"Prepare & play");
             }
 
+#ifdef WUWA_EMBEDDED_PREVIEW
+            ImGui::BeginDisabled(!ready||!allOk||!allVisible);
+            if(ui::choice(zh?"3D 精修工作台":"3D Studio",false,{w,30.f})){
+                studioPending_=++studioSerial_;
+                mmd_prepare_project(stage,true,studioPending_);
+                if(!mm::service.busy())studioPending_=0;
+            }
+            ImGui::EndDisabled();
+#endif
             const bool guided=ready&&(!allCast||dupSlot||!allTracks);
             const bool canPlay=ready&&allOk&&allVisible;
             ImGui::BeginDisabled(!canPlay&&!guided);
@@ -1428,10 +1439,7 @@
                     const int tg=missTrackIdx/2,ts=missTrackIdx%2;
                     if(tg!=group_){remember_group();activate_project(project_,tg);}
                     m.editSide=ts;
-                    mm::Request req;req.task=mm::Task::Pick;
-                    req.selection=std::string("track\n")+"BBCAFFLLGGCA"[ts];
-                    m.pendingTrack=ts;
-                    m.submit(std::move(req));
+                    browse_motion(ts);
                 }else{
                     mmd_prepare_project(stage,true);
                 }
@@ -1445,12 +1453,129 @@
         ui::end_section();
     }
 
+    struct MmdFileBrowser {
+        int track{-2}; // -2 closed, -1 batch
+        std::filesystem::path folder;
+        struct Item { bool directory; std::string name; };
+        std::vector<Item> items;
+        std::array<char,1024> address{};
+        std::array<char,128> filter{};
+        bool failed{},scrollTop{};
+        bool accepts(const std::filesystem::path& file)const{
+            auto ext=file.extension().wstring();
+            auto is=[&](const wchar_t* s){return _wcsicmp(ext.c_str(),s)==0;};
+            if(track==3||track==11)return is(L".wav")||is(L".mp3")||is(L".flac")||is(L".ogg")||is(L".m4a");
+            return is(L".vmd")||(track<0&&is(L".zip"));
+        }
+        void scan(std::filesystem::path dir){
+            namespace fs=std::filesystem;
+            std::error_code ec;
+            if(!dir.is_absolute()){failed=true;return;}
+            dir=dir.lexically_normal();
+            fs::directory_iterator it(dir,ec);
+            if(ec){failed=true;return;}
+            items.clear();folder=dir;filter[0]=0;scrollTop=true;
+            std::snprintf(address.data(),address.size(),"%s",wuwa_live_mmd::utf8(folder).c_str());
+            for(;it!=fs::directory_iterator{};it.increment(ec)){
+                if(ec)break;
+                std::error_code itemError;
+                const bool sub=it->is_directory(itemError);
+                if(!itemError&&(sub||accepts(it->path())))
+                    items.push_back({sub,wuwa_live_mmd::utf8(it->path().filename())});
+            }
+            failed=bool(ec);
+            std::sort(items.begin(),items.end(),[](const Item& a,const Item& b){
+                return a.directory!=b.directory?a.directory>b.directory:a.name<b.name;
+            });
+        }
+    } mmdFiles_;
+    void browse_motion(int track){
+        auto& f=mmdFiles_;
+        f.track=track;
+        if(f.folder.empty()){
+            for(const auto& path:mmd_.changes){
+                if(path.empty()||path=="-")continue;
+                auto parent=std::filesystem::path(std::u8string(path.begin(),path.end())).parent_path();
+                if(parent.is_absolute()){f.folder=parent;break;}
+            }
+            if(f.folder.empty()&&!mmd_.source.path.empty()){
+                const auto& path=mmd_.source.path;
+                f.folder=std::filesystem::path(std::u8string(path.begin(),path.end())).parent_path();
+            }
+            if(f.folder.empty())f.folder=wuwa_live_dance::directory.root_path();
+        }
+        f.scan(f.folder);
+    }
+    void submit_motion_file(const std::string& path){
+        namespace mm=wuwa_live_mmd;
+        auto& f=mmdFiles_;
+        mm::Request req;req.task=mm::Task::Pick;
+        if(f.track>=0){
+            mmd_.pendingTrack=f.track;
+            req.selection=std::string("track\n")+"BBCAFFLLGGCA"[f.track];
+            if(!path.empty())req.selection+="\n"+path;
+        }else{
+            mmd_.requested=mmd_.dancers;
+            if(!path.empty())req.selection="inspect\n"+path;
+        }
+        f.track=-2;
+        mmd_.submit(std::move(req));
+    }
+    void draw_motion_files(bool zh){
+        namespace ui=wuwa_live_ui;
+        auto& f=mmdFiles_;
+        if(ui::choice(zh?"返回":"Back",false,{64,26})){f.track=-2;return;}
+        ImGui::SameLine();
+        if(ui::choice(zh?"上一级":"Up",false,{74,26}))f.scan(f.folder.parent_path());
+        ImGui::SameLine();
+        if(ui::choice(zh?"系统窗口":"Windows",false,{98,26})){submit_motion_file({});return;}
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"外部窗口可能收起相机面板，按 F11 返回":"External picker may close the camera panel. Press F11 to return.");
+        const DWORD drives=GetLogicalDrives();
+        int count=0;
+        for(int i=0;i<26;++i)if(drives&(1u<<i)){
+            char drive[]{char('A'+i),':','\\',0};
+            if(count++%7!=0)ImGui::SameLine();
+            if(ui::choice(drive,false,{42,24}))f.scan(drive);
+        }
+        ImGui::SetNextItemWidth(-1);
+        if(ImGui::InputText("##path",f.address.data(),f.address.size(),ImGuiInputTextFlags_EnterReturnsTrue)){
+            std::string path=f.address.data();
+            f.scan(std::filesystem::path(std::u8string(path.begin(),path.end())));
+        }
+        ImGui::SetNextItemWidth(-1);
+        if(ImGui::InputTextWithHint("##filter",zh?"筛选文件或文件夹":"Filter files or folders",f.filter.data(),f.filter.size()))f.scrollTop=true;
+        if(f.failed)ui::muted(zh?"目录无法读取，请选择其他目录":"Cannot read folder");
+        else ui::muted(f.track<0?"ZIP / VMD":(f.track==3||f.track==11)?"WAV / MP3 / OGG / FLAC / M4A":"VMD");
+        std::filesystem::path next;
+        if(ImGui::BeginChild("##mmd_files",{0,0},true)){
+            if(f.scrollTop){ImGui::SetScrollY(0.f);f.scrollTop=false;}
+            for(const auto& item:f.items){
+                if(f.filter[0]&&item.name.find(f.filter.data())==std::string::npos)continue;
+                ImGui::PushID(item.name.c_str());
+                const auto label=(item.directory?"[+] ":"    ")+item.name;
+                const bool clicked=ImGui::Selectable(label.c_str(),false,0,{0,25});
+                if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",item.name.c_str());
+                ImGui::PopID();
+                if(clicked){
+                    auto file=f.folder/std::filesystem::path(std::u8string(item.name.begin(),item.name.end()));
+                    if(item.directory)next=file;
+                    else submit_motion_file(wuwa_live_mmd::utf8(file));
+                    break;
+                }
+            }
+        }
+        ImGui::EndChild();
+        if(!next.empty())f.scan(next);
+    }
+
+
     void draw_mmd(const wuwa_live_state::RuntimeStatus& status,uint32_t lang,uint64_t texture){
         namespace duo=wuwa_live_duo;
         namespace mm=wuwa_live_mmd;
         const bool zh=lang==0;
         auto& m=mmd_;
         projects_open();
+        if(mmdFiles_.track!=-2){draw_motion_files(zh);return;}
         const int curGroupActors=std::clamp(projects_[project_].count-group_*2,1,2);
         if(m.sync(curGroupActors)){
             if(m.last&&m.last->prepared&&m.last->groupCount>1){
@@ -1468,6 +1593,9 @@
         }
         const bool ready=status.in_world&&status.host_ready&&!status.faulted&&wuwa_live_settings::store.get().enabled;
         const bool busy=mm::service.busy();
+#ifdef WUWA_EMBEDDED_PREVIEW
+        if(studioPending_&&!busy&&finish_timeline_prepare(mm::service.latest_result()))return;
+#endif
         const bool locked=busy||stage.hand!=0;
         const float avail=ImGui::GetContentRegionAvail().x;
         const bool showSide=project_side_open()&&avail>=620.f;

@@ -1,6 +1,5 @@
     int tongue_view_=0,tongue_handle_=-1;
     std::array<int,5> tongue_start_{};
-#if __has_include("WuWaLiveTongueMesh.hpp")
     bool tongue_canvas(int model,std::array<int,5>& t,float gap,bool zh){
         using namespace wuwa_live_preview;
         const auto& m=oralModels[model];
@@ -98,6 +97,3 @@
         else wuwa_live_ui::muted(zh?(side?"拖舌尖伸缩、上翘 · 拖舌面调弧度":"拖舌尖摆动、伸缩 · 拖粉点卷舌"):(side?"Drag tip to reach or lift":"Drag tip to steer, pink to roll"));
         return changed;
     }
-#else
-    bool tongue_canvas(int,std::array<int,5>&,float,bool){return false;}
-#endif

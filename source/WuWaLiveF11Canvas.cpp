@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "WuWaLiveF11Canvas.hpp"
+#include "WuWaLiveSettings.hpp"
 #include "WuWaLiveEmbeddedRenderer.hpp"
 #include "WuWaLiveSharedState.hpp"
 #include "WuWaLivePreview.hpp"
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -23,6 +25,82 @@ constexpr UINT detach_message = WM_APP + 0x731;
 constexpr UINT standalone_quit_message = WM_APP + 0x732;
 constexpr UINT standalone_sync_message = WM_APP + 0x733;
 constexpr UINT_PTR subclass_id = 0x574c4631;
+struct BlitSurface {
+    HDC mem_dc{};
+    HBITMAP bmp{};
+    HGDIOBJ old_bmp{};
+    std::uint32_t* bits{};
+    int width{}, height{};
+    uint64_t uploaded_gen{};
+
+    void reset() noexcept {
+        if (mem_dc) {
+            if (old_bmp) SelectObject(mem_dc, old_bmp);
+            DeleteDC(mem_dc);
+        }
+        if (bmp) DeleteObject(bmp);
+        mem_dc = nullptr; bmp = nullptr; old_bmp = nullptr; bits = nullptr;
+        width = height = 0; uploaded_gen = 0;
+    }
+    bool ensure(HDC ref_dc, int w, int h) noexcept {
+        if (w <= 0 || h <= 0) return false;
+        if (mem_dc && bmp && bits && width == w && height == h) return true;
+        reset();
+        mem_dc = CreateCompatibleDC(ref_dc);
+        if (!mem_dc) return false;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* raw{};
+        bmp = CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &raw, nullptr, 0);
+        if (!bmp || !raw) { reset(); return false; }
+        old_bmp = SelectObject(mem_dc, bmp);
+        bits = static_cast<std::uint32_t*>(raw);
+        width = w; height = h; uploaded_gen = 0;
+        return true;
+    }
+    void present(HDC dc, std::mutex& mtx, wuwa_live_embedded::Renderer* renderer,
+                 int w, int h, uint64_t gen, const RECT* paint_rc) noexcept {
+        if (w <= 0 || h <= 0) return;
+        if (ensure(dc, w, h)) {
+            bool valid = (uploaded_gen == gen && gen != 0);
+            if (!valid) {
+                std::scoped_lock rlock(mtx);
+                if (const auto* src = wuwa_live_embedded::pixels(renderer)) {
+                    std::memcpy(bits, src, static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * sizeof(std::uint32_t));
+                    uploaded_gen = gen;
+                    valid = true;
+                }
+            }
+            if (!valid) return;
+            int bx = 0, by = 0, bw = w, bh = h;
+            if (paint_rc) {
+                bx = std::clamp(static_cast<int>(paint_rc->left), 0, w);
+                by = std::clamp(static_cast<int>(paint_rc->top), 0, h);
+                const int ex = std::clamp(static_cast<int>(paint_rc->right), bx, w);
+                const int ey = std::clamp(static_cast<int>(paint_rc->bottom), by, h);
+                bw = ex - bx; bh = ey - by;
+            }
+            if (bw > 0 && bh > 0) BitBlt(dc, bx, by, bw, bh, mem_dc, bx, by, SRCCOPY);
+            return;
+        }
+        std::scoped_lock rlock(mtx);
+        if (const auto* src = wuwa_live_embedded::pixels(renderer)) {
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, src, &info, DIB_RGB_COLORS);
+        }
+    }
+};
+
 struct State {
     HMODULE module{}, lifetime{};
     std::wstring profiles;
@@ -35,7 +113,7 @@ struct State {
     std::atomic<bool> input_active{false};
     wuwa_live_embedded::Renderer* renderer{};
     std::atomic<bool> stopping{true};
-    bool seen{}, shown{}, dirty{}, added_clip{}, sizing{}, host_click{};
+    bool seen{}, shown{}, dirty{}, urgent{}, added_clip{}, sizing{}, host_click{};
     bool primary_sample{}, pointer_captured{}, button_down[3]{}, cursor_inside{}, input_forward_logged{};
     int last_cursor_x{-2147483647}, last_cursor_y{-2147483647};
     int last_raw_screen_x{-2147483647}, last_raw_screen_y{-2147483647};
@@ -45,6 +123,8 @@ struct State {
     std::atomic<bool> failed{false};
     Failure failure{};
     int width{}, height{}, frame_width{}, frame_height{};
+    uint64_t frame_gen{};
+    BlitSurface surface{};
     int live_width{},live_height{};
     std::atomic<int> editorSize{};
     RECT native_bounds{};
@@ -54,8 +134,10 @@ struct State {
     unsigned settling{};
 } state;
 std::atomic<bool> forwarded_right{false};
+std::atomic<bool> forwarded_middle{false};
 std::atomic<bool> right_click_logged{false};
 bool key_right_sample{false};
+bool key_middle_sample{false};
 
 struct StandaloneState {
     HANDLE thread{};
@@ -70,10 +152,12 @@ struct StandaloneState {
     std::deque<MSG> input_queue;
     HHOOK input_hook{};
     DWORD hooked_thread{};
-    bool dirty{}, moving{}, positioned{}, photo_positioned{}, collapsed{}, styled_photo{};
+    bool dirty{}, urgent{}, moving{}, positioned{}, photo_positioned{}, collapsed{}, styled_photo{};
     POINT move_grab{}, pos{}, photo_pos{}, editorPos{};
     int editorSize{};
     int width{}, height{}, frame_width{}, frame_height{}, rgn_w{}, rgn_h{};
+    uint64_t frame_gen{};
+    BlitSurface surface{};
     float scale = 4.f / 3.f;
     ULONGLONG last_draw{};
     unsigned settling{};
@@ -109,7 +193,9 @@ void release_focus(bool closing=false) {
     state.pointer_captured = false;
     state.cursor_inside = false;
     forwarded_right.store(false, std::memory_order_release);
+    forwarded_middle.store(false, std::memory_order_release);
     key_right_sample = false;
+    key_middle_sample = false;
     state.last_cursor_x = state.last_cursor_y = -2147483647;
     state.last_raw_screen_x = state.last_raw_screen_y = -2147483647;
     { std::scoped_lock lock(state.input_mutex); state.input_queue.clear(); }
@@ -171,6 +257,7 @@ void apply_button_locked(int button, bool down, int cx, int cy, bool from_parent
         wuwa_live_embedded::mouse_button(state.renderer, button, down);
     }
     state.dirty = true;
+    state.urgent = true;
 }
 void apply_mouse_button(int button,bool down,int cx,int cy,bool from_parent_forward) {
     std::scoped_lock lock(state.renderer_mutex);
@@ -203,6 +290,16 @@ void poll_hover_cursor() {
         RECT rect{};
         if(ScreenToClient(canvas,&pt) && GetClientRect(canvas,&rect) && (!rkey || PtInRect(&rect,pt))){
             apply_mouse_button(1,rkey,pt.x,pt.y,false);
+        }
+    }
+    const bool mkey=(GetAsyncKeyState(VK_MBUTTON)&0x8000)!=0;
+    const bool mchanged=mkey!=key_middle_sample;
+    key_middle_sample=mkey;
+    if(mchanged && mkey!=state.middle_held.load(std::memory_order_acquire)){
+        POINT pt=screen;
+        RECT rect{};
+        if(ScreenToClient(canvas,&pt) && GetClientRect(canvas,&rect) && (!mkey || PtInRect(&rect,pt))){
+            apply_mouse_button(2,mkey,pt.x,pt.y,false);
         }
     }
     if (screen.x == state.last_raw_screen_x && screen.y == state.last_raw_screen_y) return;
@@ -268,7 +365,7 @@ void drain_input_locked() {
                  event.message == WM_SYSKEYDOWN || event.message == WM_SYSKEYUP)
             key(state.renderer, static_cast<unsigned>(event.wParam), event.message == WM_KEYDOWN || event.message == WM_SYSKEYDOWN);
     }
-    if (!events.empty()) state.dirty = true;
+    if (!events.empty()) { state.dirty = true; state.urgent = true; }
 }
 bool peek_raw_mouse_buttons(LPARAM raw_handle) noexcept {
     const HWND canvas = state.canvas.load();
@@ -422,6 +519,7 @@ void fit_content() {
         }
         return;
     }
+    if(state.editorSize.load())release_focus();
     state.editorSize=0;
     const float logical_w = base_w + 40.f;
     const float scale = (std::min)(4.f/3.f, (work.right - work.left - 32) / logical_w);
@@ -457,13 +555,15 @@ void frame() {
         std::scoped_lock rlock(state.renderer_mutex);
         if (!state.renderer) return;
         drain_input_locked();
-        if(state.dirty)state.settling=2;
+        if (state.urgent) state.settling = 2;
+        state.urgent = false;
         const int logical_width=state.width;
         const int logical_height=state.height;
         drawn = wuwa_live_embedded::draw(state.renderer, logical_width, logical_height, state.language,state.scale,true);
         if (drawn) {
             state.frame_width = logical_width;
             state.frame_height = logical_height;
+            ++state.frame_gen;
             state.last_draw = GetTickCount64();
             state.dirty = false;
             if(state.settling)--state.settling;
@@ -496,10 +596,10 @@ void show(bool value) {
             PostMessageW(win, standalone_sync_message, 0, 0);
     }
     state.shown = value;
-    if (!value) { release_focus(true);restore_host_size(); }
+    if (!value) { release_focus(true);restore_host_size();state.surface.reset(); }
     if(value){GetWindowRect(state.parent,&state.native_bounds);layout();}
     ShowWindow(state.canvas, value ? SW_SHOWNOACTIVATE : SW_HIDE);
-    if (value) { state.dirty = true; frame(); }
+    if (value) { state.dirty = true; state.urgent = true; frame(); }
 }
 void layout() {
     RECT r{};
@@ -519,9 +619,11 @@ void layout() {
     state.scale=state.width/base_w;
     SetWindowPos(state.canvas,HWND_TOP,left,top,state.width,state.height,SWP_NOACTIVATE);
     state.dirty = true;
+    state.urgent = true;
 }
 void detach(HWND parent) {
     show(false);
+    state.surface.reset();
     if (state.canvas) DestroyWindow(state.canvas);
     state.canvas = nullptr;
     if (state.input_hook) UnhookWindowsHookEx(state.input_hook);
@@ -541,15 +643,9 @@ LRESULT CALLBACK canvas_proc(HWND window, UINT message, WPARAM key, LPARAM data)
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: case WM_PRINTCLIENT: {
         PAINTSTRUCT p{}; const auto dc = message == WM_PAINT ? BeginPaint(window, &p) : reinterpret_cast<HDC>(key);
-        {
-            std::scoped_lock rlock(state.renderer_mutex);
-            if (const auto bits = pixels(state.renderer)) {
-                BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                info.bmiHeader.biWidth = state.frame_width; info.bmiHeader.biHeight = -state.frame_height;
-                info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
-                SetDIBitsToDevice(dc,0,0,state.frame_width,state.frame_height,0,0,0,state.frame_height,bits,&info,DIB_RGB_COLORS);
-            }
-        }
+        state.surface.present(dc, state.renderer_mutex, state.renderer,
+            state.frame_width, state.frame_height, state.frame_gen,
+            message == WM_PAINT ? &p.rcPaint : nullptr);
         if (message == WM_PAINT) EndPaint(window, &p);
         return 0;
     }
@@ -558,7 +654,17 @@ LRESULT CALLBACK canvas_proc(HWND window, UINT message, WPARAM key, LPARAM data)
             if (state.input_active && GetForegroundWindow() != state.owner) release_focus();
             { std::scoped_lock lock(state.renderer_mutex); drain_input_locked(); }
             poll_hover_cursor();
-            if (wuwa_live_preview::first_frame.exchange(false) || state.dirty || state.settling || GetTickCount64() - state.last_draw >= 250) frame();
+            const auto now = GetTickCount64();
+            const auto elapsed = now >= state.last_draw ? (now - state.last_draw) : 250ULL;
+            const auto stageMs = wuwa_live_preview::stage_refresh_ms.load(std::memory_order_relaxed);
+            const bool readyFrame = wuwa_live_preview::first_frame.load(std::memory_order_acquire);
+            const ULONGLONG minPace = state.editorSize.load(std::memory_order_relaxed) >= 1440 ? 25ULL : 0ULL;
+            const bool pacedReady = elapsed >= minPace && (readyFrame || state.dirty || state.settling);
+            const bool periodic = elapsed >= (stageMs ? static_cast<ULONGLONG>(stageMs) : 250ULL);
+            if (state.urgent || pacedReady || periodic) {
+                if (readyFrame) wuwa_live_preview::first_frame.exchange(false, std::memory_order_acq_rel);
+                frame();
+            }
         }
         return 0;
     case WM_MOUSEMOVE: {
@@ -596,8 +702,8 @@ LRESULT CALLBACK canvas_proc(HWND window, UINT message, WPARAM key, LPARAM data)
             std::scoped_lock rlock(state.renderer_mutex);
             mouse_wheel(state.renderer, static_cast<float>(GET_WHEEL_DELTA_WPARAM(key)) / WHEEL_DELTA);
         }
-        state.dirty = true; return 0;
-    case WM_NCDESTROY: KillTimer(window, 1); break;
+        state.dirty = true; state.urgent = true; return 0;
+    case WM_NCDESTROY: KillTimer(window, 1); state.surface.reset(); break;
     }
     return DefWindowProcW(window, message, key, data);
 }
@@ -650,6 +756,7 @@ LRESULT CALLBACK parent_proc(HWND window, UINT message, WPARAM key, LPARAM data,
                         if (state.renderer)
                             wuwa_live_embedded::mouse_wheel(state.renderer, static_cast<float>(GET_WHEEL_DELTA_WPARAM(key)) / WHEEL_DELTA);
                         state.dirty = true;
+                        state.urgent = true;
                     }
                     return 0;
                 }
@@ -715,7 +822,11 @@ bool attach(HWND parent) {
     state.canvas = CreateWindowExW(WS_EX_NOPARENTNOTIFY, canvas_class, L"", WS_CHILD,
                                    0, 0, 1, 1, parent, nullptr, state.module, nullptr);
     if (!state.canvas) return false;
-    state.input_hook = SetWindowsHookExW(WH_GETMESSAGE, input_hook, state.module, GetWindowThreadProcessId(state.owner, nullptr));
+    // This canvas only receives messages from the game window in this process.
+    DWORD pid{};
+    const DWORD tid=GetWindowThreadProcessId(state.owner,&pid);
+    if(!tid||pid!=GetCurrentProcessId())return false;
+    state.input_hook = SetWindowsHookExW(WH_GETMESSAGE, input_hook, nullptr, tid);
     if (!state.input_hook || !SetTimer(state.canvas, 1, 16, nullptr) ||
         !SetWindowSubclass(parent, parent_proc, subclass_id, 0)) return false;
     const auto style = GetWindowLongPtrW(parent, GWL_STYLE);
@@ -773,6 +884,7 @@ void standalone_drain_input() {
             key(state.renderer, static_cast<unsigned>(event.wParam), event.message == WM_KEYDOWN || event.message == WM_SYSKEYDOWN);
     }
     standalone.dirty = true;
+    standalone.urgent = true;
 }
 
 LRESULT CALLBACK standalone_input_hook_proc(int code, WPARAM removed, LPARAM data) {
@@ -782,7 +894,9 @@ LRESULT CALLBACK standalone_input_hook_proc(int code, WPARAM removed, LPARAM dat
         const HWND owner = standalone.game_hwnd.load(std::memory_order_acquire);
         const HWND win = standalone.window.load(std::memory_order_acquire);
         if (owner && win && message.hwnd == owner && GetForegroundWindow() == owner) {
-            if (message.message == WM_INPUT && message.lParam) {
+            const bool is_photo = standalone.photo_mode.load(std::memory_order_acquire);
+            const bool raw_input = message.message == WM_INPUT && message.lParam;
+            if (raw_input) {
                 RAWINPUT raw{};
                 UINT sz = sizeof(raw);
                 if (GetRawInputData(reinterpret_cast<HRAWINPUT>(message.lParam), RID_INPUT, &raw, &sz, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
@@ -805,6 +919,12 @@ LRESULT CALLBACK standalone_input_hook_proc(int code, WPARAM removed, LPARAM dat
                     }
                 }
             }
+            if (!is_photo && (raw_input ||
+                (message.message >= WM_MOUSEFIRST && message.message <= WM_MOUSELAST && message.message != WM_MOUSEWHEEL))) {
+                if (raw_input && GET_RAWINPUT_CODE_WPARAM(message.wParam) == RIM_INPUT)
+                    DefWindowProcW(owner, WM_INPUT, message.wParam, message.lParam);
+                message.message = WM_NULL;
+            }
             if (message.message == WM_MOUSEWHEEL) {
                 const POINT point{GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)};
                 if (WindowFromPoint(point) == win) {
@@ -815,7 +935,7 @@ LRESULT CALLBACK standalone_input_hook_proc(int code, WPARAM removed, LPARAM dat
                     message.message = WM_NULL;
                 }
             }
-            const bool is_photo = standalone.photo_mode.load(std::memory_order_acquire);
+            if (!is_photo && message.message == WM_MOUSEWHEEL) message.message = WM_NULL;
             if (is_photo && (message.message == WM_LBUTTONDOWN || message.message == WM_RBUTTONDOWN || message.message == WM_MBUTTONDOWN)) {
                 if (standalone.input_active.load(std::memory_order_acquire) || standalone.wants_text.load(std::memory_order_acquire)) {
                     standalone.input_active.store(false, std::memory_order_release);
@@ -832,10 +952,17 @@ LRESULT CALLBACK standalone_input_hook_proc(int code, WPARAM removed, LPARAM dat
                     if (message.message == WM_KEYDOWN && !(message.lParam & (1LL << 30)))
                         PostMessageW(win, WM_CLOSE, 0, 0);
                     message.message = WM_NULL;
+                } else if (!is_photo && (message.message == WM_KEYDOWN || message.message == WM_KEYUP) &&
+                           (message.wParam == VK_F11 ||
+                            message.wParam == static_cast<WPARAM>(wuwa_live_settings::store.get().toggle_vk))) {
+                    // ReShade still owns the configurable standalone toggle.
+                    return CallNextHookEx(nullptr, code, removed, data);
                 } else if (capture_keys) {
                     if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) TranslateMessage(&message);
                     std::scoped_lock lock(standalone.input_mutex);
                     standalone.input_queue.push_back(message);
+                    message.message = WM_NULL;
+                } else if (!is_photo && message.message != WM_KEYUP && message.message != WM_SYSKEYUP) {
                     message.message = WM_NULL;
                 }
             } else if (capture_keys &&
@@ -870,11 +997,12 @@ void standalone_unhook_input() {
 
 void standalone_ensure_input_hook() {
     const HWND owner = standalone.game_hwnd.load(std::memory_order_acquire);
-    const DWORD tid = (owner && IsWindow(owner)) ? GetWindowThreadProcessId(owner, nullptr) : 0;
-    if (!tid) { standalone_unhook_input(); return; }
+    DWORD pid{};
+    const DWORD tid = owner ? GetWindowThreadProcessId(owner, &pid) : 0;
+    if (!tid || pid != GetCurrentProcessId()) { standalone_unhook_input(); return; }
     if (standalone.input_hook && standalone.hooked_thread == tid) return;
     standalone_unhook_input();
-    standalone.input_hook = SetWindowsHookExW(WH_GETMESSAGE, standalone_input_hook_proc, state.module, tid);
+    standalone.input_hook = SetWindowsHookExW(WH_GETMESSAGE, standalone_input_hook_proc, nullptr, tid);
     if (standalone.input_hook) standalone.hooked_thread = tid;
 }
 
@@ -950,7 +1078,10 @@ void standalone_fit_content(HWND win) {
         standalone.editorSize=custom_w;
         x=std::clamp(int(standalone.editorPos.x),int(work.left),int(work.right)-width);
         y=std::clamp(int(standalone.editorPos.y),int(work.top),int(work.bottom)-height);
-    }else standalone.editorSize=0;
+    }else{
+        if(standalone.editorSize)standalone_release_focus();
+        standalone.editorSize=0;
+    }
     if(editor)standalone.editorPos={x,y};
     else if (is_photo) standalone.photo_pos = {x, y};
     else standalone.pos = {x, y};
@@ -970,6 +1101,7 @@ void standalone_fit_content(HWND win) {
         cur.right - cur.left == width && cur.bottom - cur.top == height) return;
     SetWindowPos(win, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     standalone.dirty = true;
+    standalone.urgent = true;
 }
 
 void standalone_frame(HWND win) {
@@ -988,7 +1120,8 @@ void standalone_frame(HWND win) {
         std::scoped_lock rlock(state.renderer_mutex);
         if (!state.renderer) return;
         standalone_drain_input();
-        if (standalone.dirty) standalone.settling = 2;
+        if (standalone.urgent) standalone.settling = 2;
+        standalone.urgent = false;
         const int lw = standalone.width;
         const int lh = standalone.height;
         wuwa_live_embedded::set_hotkey_hint(state.renderer, hint.data());
@@ -998,6 +1131,7 @@ void standalone_frame(HWND win) {
         if (drawn) {
             standalone.frame_width = lw;
             standalone.frame_height = lh;
+            ++standalone.frame_gen;
             standalone.last_draw = GetTickCount64();
             standalone.dirty = false;
             if (standalone.settling) --standalone.settling;
@@ -1056,6 +1190,12 @@ void standalone_apply_show(HWND win, bool want) {
             ClipCursor(nullptr);
             while (ShowCursor(TRUE) < 0 && standalone.added_cursor_shows < 16) ++standalone.added_cursor_shows;
             standalone_ensure_input_hook();
+            if (!standalone.input_hook) {
+                report("WuWaLive: standalone input registration failed; falling back to overlay");
+                standalone.failed.store(true, std::memory_order_release);
+                standalone_apply_show(win,false);
+                return;
+            }
         } else {
             // Photo Mode keeps zero hooks on the game thread so native camera/UI/gamepad/Esc stay 100% untouched.
             standalone_unhook_input();
@@ -1064,11 +1204,13 @@ void standalone_apply_show(HWND win, bool want) {
         ShowWindow(win, SW_SHOWNOACTIVATE);
         SetWindowPos(win, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         standalone.dirty = true;
+        standalone.urgent = true;
         standalone_frame(win);
     } else {
         if (standalone.moving) { standalone.moving = false; if (GetCapture() == win) ReleaseCapture(); }
         standalone_unhook_input();
         standalone_release_focus(!is_photo && !visible());
+        standalone.surface.reset();
         ShowWindow(win, SW_HIDE);
         while (standalone.added_cursor_shows > 0) { ShowCursor(FALSE); --standalone.added_cursor_shows; }
         wuwa_live_state::bus.standalone_cursor_wanted.store(false, std::memory_order_release);
@@ -1086,17 +1228,9 @@ LRESULT CALLBACK standalone_proc(HWND win, UINT message, WPARAM key, LPARAM data
     case WM_PAINT: case WM_PRINTCLIENT: {
         PAINTSTRUCT p{};
         const auto dc = message == WM_PAINT ? BeginPaint(win, &p) : reinterpret_cast<HDC>(key);
-        {
-            std::scoped_lock rlock(state.renderer_mutex);
-            if (const auto bits = pixels(state.renderer); bits && standalone.frame_width > 0 && standalone.frame_height > 0) {
-                BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                info.bmiHeader.biWidth = standalone.frame_width;
-                info.bmiHeader.biHeight = -standalone.frame_height;
-                info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
-                SetDIBitsToDevice(dc, 0, 0, standalone.frame_width, standalone.frame_height,
-                    0, 0, 0, standalone.frame_height, bits, &info, DIB_RGB_COLORS);
-            }
-        }
+        standalone.surface.present(dc, state.renderer_mutex, state.renderer,
+            standalone.frame_width, standalone.frame_height, standalone.frame_gen,
+            message == WM_PAINT ? &p.rcPaint : nullptr);
         if (message == WM_PAINT) EndPaint(win, &p);
         return 0;
     }
@@ -1127,7 +1261,26 @@ LRESULT CALLBACK standalone_proc(HWND win, UINT message, WPARAM key, LPARAM data
         const HWND owner = standalone.game_hwnd.load(std::memory_order_acquire);
         if (owner && IsWindow(owner)) {
             const HWND fg = GetForegroundWindow();
-            if (IsIconic(owner) || (fg && fg != owner && fg != win)) {
+            // The picker can minimize a fullscreen owner. Its process may exit
+            // before Windows gives focus back. Neither event means "close F11".
+            static bool behindPicker = false;
+            const bool picking=!is_photo && wuwa_live_state::mmd_picker_open.load();
+            const bool away=IsIconic(owner) || (fg && fg != owner && fg != win);
+            if (picking || (behindPicker && !is_photo && (away || !fg))) {
+                if (!behindPicker) {
+                    standalone_release_focus();
+                    SetWindowPos(win, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    behindPicker = true;
+                }
+                if (!picking || IsIconic(owner)) ShowWindow(win, SW_HIDE);
+                return 0;
+            }
+            if (behindPicker) {
+                behindPicker = false;
+                SetWindowPos(win, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                standalone.dirty=true;
+            }
+            if (away) {
                 standalone.desired_open.store(false, std::memory_order_release);
                 if (is_photo) standalone.photo_close_requested.store(true, std::memory_order_release);
                 else standalone.close_requested.store(true, std::memory_order_release);
@@ -1146,7 +1299,8 @@ LRESULT CALLBACK standalone_proc(HWND win, UINT message, WPARAM key, LPARAM data
         }
         if (standalone.input_active.load(std::memory_order_acquire) && owner && GetForegroundWindow() != owner)
             standalone_release_focus();
-        if ((!is_photo && wuwa_live_preview::first_frame.exchange(false)) || standalone.dirty || standalone.settling || GetTickCount64() - standalone.last_draw >= 250)
+        const auto stageMs = (!is_photo ? wuwa_live_preview::stage_refresh_ms.load(std::memory_order_relaxed) : 0u);
+        if ((!is_photo && wuwa_live_preview::first_frame.exchange(false)) || standalone.dirty || standalone.settling || GetTickCount64() - standalone.last_draw >= (stageMs ? stageMs : 250))
             standalone_frame(win);
         return 0;
     }
@@ -1232,6 +1386,7 @@ LRESULT CALLBACK standalone_proc(HWND win, UINT message, WPARAM key, LPARAM data
         }
         if(!down&&!(key&(MK_LBUTTON|MK_RBUTTON|MK_MBUTTON))&&GetCapture()==win)ReleaseCapture();
         standalone.dirty = true;
+        standalone.urgent = true;
         return 0;
     }
     case WM_CAPTURECHANGED:
@@ -1241,15 +1396,18 @@ LRESULT CALLBACK standalone_proc(HWND win, UINT message, WPARAM key, LPARAM data
             for (int button = 0; button < 3; ++button) mouse_button(state.renderer, button, false);
         }
         standalone.dirty = true;
+        standalone.urgent = true;
         return 0;
     case WM_MOUSEWHEEL: {
         std::scoped_lock rlock(state.renderer_mutex);
         mouse_wheel(state.renderer, static_cast<float>(GET_WHEEL_DELTA_WPARAM(key)) / WHEEL_DELTA);
         standalone.dirty = true;
+        standalone.urgent = true;
         return 0;
     }
     case WM_NCDESTROY:
         KillTimer(win, 1);
+        standalone.surface.reset();
         standalone_unhook_input();
         standalone.window.store(nullptr, std::memory_order_release);
         PostQuitMessage(0);
@@ -1336,10 +1494,11 @@ bool visible() {
     const auto canvas = state.canvas.load();
     return canvas && IsWindowVisible(canvas);
 }
-void forward_pointer(HWND game,bool right,short wheel) {
+void forward_pointer(HWND game,bool right,short wheel,bool middle) {
     const HWND canvas=state.canvas.load();
     if(!canvas || !IsWindowVisible(canvas) || GetForegroundWindow()!=game){
         forwarded_right.store(false,std::memory_order_release);
+        forwarded_middle.store(false,std::memory_order_release);
         return;
     }
     POINT screen{};
@@ -1347,17 +1506,23 @@ void forward_pointer(HWND game,bool right,short wheel) {
     if(!real_cursor_pos(screen)||!GetWindowRect(canvas,&bounds))return;
     const bool inside=PtInRect(&bounds,screen)!=FALSE;
     const bool prev_right=forwarded_right.exchange(right,std::memory_order_acq_rel);
-    const bool held=state.right_held.load(std::memory_order_acquire);
-    if(!inside&&!held)return;
+    const bool prev_middle=forwarded_middle.exchange(middle,std::memory_order_acq_rel);
+    const bool held_r=state.right_held.load(std::memory_order_acquire);
+    const bool held_m=state.middle_held.load(std::memory_order_acquire);
+    if(!inside&&!held_r&&!held_m)return;
     const LPARAM pos=MAKELPARAM(screen.x-bounds.left,screen.y-bounds.top);
     const auto now=GetTickCount64();
     std::scoped_lock lock(state.input_mutex);
-    // Only forward edges of ReShade's own right-button signal so we never
-    // synthesize a fake WM_RBUTTONUP while canvas_proc / input_hook owns the press.
-    if(right && !prev_right && !held && inside)
+    // Only forward edges of ReShade's own button signals so we never
+    // synthesize a fake UP while canvas_proc / input_hook owns the press.
+    if(right && !prev_right && !held_r && inside)
         state.input_queue.push_back(MSG{canvas,WM_RBUTTONDOWN,0,pos});
-    else if(!right && prev_right && held)
+    else if(!right && prev_right && held_r)
         state.input_queue.push_back(MSG{canvas,WM_RBUTTONUP,0,pos});
+    if(middle && !prev_middle && !held_m && inside)
+        state.input_queue.push_back(MSG{canvas,WM_MBUTTONDOWN,0,pos});
+    else if(!middle && prev_middle && held_m)
+        state.input_queue.push_back(MSG{canvas,WM_MBUTTONUP,0,pos});
     if(inside&&wheel&&now-state.last_raw_wheel_ms.load()>=35){
         const int delta=std::abs(int(wheel))<WHEEL_DELTA?int(wheel)*WHEEL_DELTA:int(wheel);
         state.input_queue.push_back(MSG{canvas,WM_MOUSEWHEEL,MAKEWPARAM(0,delta),pos});

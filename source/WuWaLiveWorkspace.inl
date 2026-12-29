@@ -204,7 +204,6 @@
         return false;
     }
 #include "WuWaLiveTongueCanvas.inl"
-#if __has_include("WuWaLiveOral.hpp")
     bool vertex_tongue(int model,wuwa_live_pose::JointOffsets& values,bool zh){
         using namespace wuwa_live_pose;
         if(model<0||model==23||model>=int(std::size(wuwa_live_preview::oralRanges))||
@@ -268,9 +267,6 @@
         }
         return changed;
     }
-#else
-    bool vertex_tongue(int,wuwa_live_pose::JointOffsets&,bool){return false;}
-#endif
     // Only the verified head-local rig has five independently weighted tongue bones.
     // Local +X is up and -Y points out of the mouth. Distant LODs omit their weights.
     bool tongue_controls(int model,wuwa_live_pose::JointOffsets& values,bool expressionChanged,bool zh){

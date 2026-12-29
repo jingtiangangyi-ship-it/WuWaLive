@@ -56,6 +56,11 @@ public:
             wuwa_live_state::bus.update_camera(feed);notify_camera_cinema_hud(false);frame.status=0;return 1;
         }
         if(frame.operation==2){
+            if(!wuwa_live_dance::performanceActive.load()){
+                notify_camera_cinema_hud(false);
+                frame.status=0;frame.hide_hud=frame.dof=0;frame.bloom=frame.vignette=0;
+                return 1;
+            }
             // Stage Optics query (DOF / Bloom / Vignette / HideHud) across Free / Track / Stage Director / POV!
             const bool dof=wuwa_live_dance::opticsDofEnabled.load();
             const float bloom=std::clamp(wuwa_live_dance::opticsBloom.load(),0.f,2.f);
@@ -67,7 +72,8 @@ public:
             const float dist=wuwa_live_dance::opticsAutoFocus.load()
                 ?wuwa_live_dance::opticsLiveFocusDist.load()
                 :wuwa_live_dance::opticsFocusDist.load();
-            frame.distance=std::clamp(dist,45.f,1500.f);
+            const float pull=wuwa_live_dance::opticsAutoFocus.load()?wuwa_live_dance::stageDefocus.load():0.f;
+            frame.distance=std::clamp(dist*(1+pull),45.f,1500.f);
             frame.fstop=std::clamp(wuwa_live_dance::opticsFstop.load(),0.9f,16.f);
             // Smooth cinema bokeh radius scaled gently by aperture opening
             const float open=std::clamp((4.5f-frame.fstop)/3.6f,0.f,1.f);

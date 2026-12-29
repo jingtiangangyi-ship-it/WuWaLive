@@ -10,6 +10,8 @@
 
 namespace wuwa_live_state {
 
+inline std::atomic<bool> mmd_picker_open{false};
+
 enum class CommandKind : int32_t {
     none = 0,
     play = 1,

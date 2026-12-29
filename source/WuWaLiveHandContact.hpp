@@ -65,23 +65,29 @@ inline Q shortest_arc_clamped(V3 from, V3 to, float max_rad) {
     return q;
 }
 
-inline bool solve_two_bone_arm_ik(
+inline bool solve_two_bone_limb_ik(
     Transform* local, Transform* world, const short* parents,
-    int cl_b, int up_b, int fo_b, int ha_b, V3 wrist_goal, float blend_w, const Config& cfg) {
-    if (up_b <= 0 || fo_b <= 0 || ha_b <= 0) return false;
+    int cl_b, int up_b, int fo_b, int ha_b, V3 end_goal, float blend_w, const Config& cfg,
+    const V3* bind_pole_hint = nullptr, bool* out_unreachable = nullptr, float* out_residual_cm = nullptr) {
+    if (out_unreachable) *out_unreachable = false;
+    if (out_residual_cm) *out_residual_cm = 0.f;
+    if (up_b <= 0 || fo_b <= 0 || ha_b <= 0 || blend_w <= 1e-5f) return false;
     const int up_p = parents[up_b];
     if (up_p < 0) return false;
 
-    // Gentle clavicle reach assist when target approaches arm length (helps shorter models reach naturally!).
+    const V3 init_end = world[ha_b].position;
+    const V3 blended_goal = init_end + (end_goal - init_end) * std::clamp(blend_w, 0.f, 1.f);
+
+    // Gentle clavicle reach assist when target approaches arm length (disabled for legs via cl_b < 0 or clav_max_deg <= 0).
     if (cl_b > 0 && parents[cl_b] >= 0 && parents[up_b] == cl_b && cfg.clav_max_deg > 0.1f) {
         const float l1_0 = length(world[fo_b].position - world[up_b].position);
         const float l2_0 = length(world[ha_b].position - world[fo_b].position);
-        const float reach_now = length(wrist_goal - world[up_b].position);
+        const float reach_now = length(blended_goal - world[up_b].position);
         const float need_ext = smooth_weight((reach_now / std::max(l1_0 + l2_0, 1e-3f) - 0.84f) / 0.16f) * blend_w;
         if (need_ext > 0.01f) {
             const V3 c_pos = world[cl_b].position;
             const V3 c_to_s = world[up_b].position - c_pos;
-            const V3 c_to_g = wrist_goal - c_pos;
+            const V3 c_to_g = blended_goal - c_pos;
             const Q dq_c = shortest_arc_clamped(c_to_s, c_to_g, cfg.clav_max_deg * need_ext * radians);
             if (dq_c.w < 0.999995f) {
                 const Q new_c_wrot = unit(dq_c * world[cl_b].rotation);
@@ -105,20 +111,26 @@ inline bool solve_two_bone_arm_ik(
     const float l1 = length(u_vec), l2 = length(f_vec);
     if (l1 < 5.f || l2 < 5.f) return false;
 
-    const V3 target_vec = wrist_goal - s_pos;
+    const V3 target_vec = blended_goal - s_pos;
     const float raw_d = length(target_vec);
     if (raw_d < 1e-4f) return false;
-    const float min_r = std::abs(l1 - l2) + 3.5f;
+    const float min_r = std::abs(l1 - l2) + 2.0f;
     const float max_r = (l1 + l2) * cfg.reach_ratio;
+    const bool clamped_far = length(end_goal - s_pos) > max_r + 1e-3f;
     const float d = std::clamp(raw_d, min_r, max_r);
     const V3 t_dir = target_vec * (1.f / raw_d);
 
-    // Keep the elbow bending cleanly in its authored plane (zero elbow flipping!).
+    // Keep the elbow/knee bending cleanly in its authored plane (zero flipping!),
+    // falling back to bind-pose bend plane when nearly straight/collinear.
     V3 pole = u_vec - t_dir * dot(u_vec, t_dir);
-    if (length(pole) < 1e-3f) {
+    if (length(pole) < 1e-2f) {
         V3 cur_sw = e_pos - s_pos;
         V3 orig_sw = w_pos - s_pos;
         pole = cur_sw - orig_sw * (dot(cur_sw, orig_sw) / std::max(dot(orig_sw, orig_sw), 1e-4f));
+    }
+    if (length(pole) < 1e-2f && bind_pole_hint) {
+        const V3 bh = *bind_pole_hint;
+        pole = bh - t_dir * dot(bh, t_dir);
     }
     if (length(pole) < 1e-3f) {
         pole = std::abs(t_dir.z) < 0.8f ? cross(t_dir, V3{0.f, 0.f, 1.f}) : cross(t_dir, V3{1.f, 0.f, 0.f});
@@ -149,11 +161,43 @@ inline bool solve_two_bone_arm_ik(
     world[fo_b].position = new_e_actual;
     world[fo_b].rotation = new_f_wrot;
 
-    // Preserve authored palm/hand world orientation so wrists never twist unnaturally.
+    // Preserve authored palm/ankle world orientation so wrists/ankles never twist unnaturally.
     local[ha_b].rotation = unit(inverse(new_f_wrot) * old_h_wrot);
     world[ha_b].position = new_e_actual + rotate(dq_f, cur_f_vec);
     world[ha_b].rotation = old_h_wrot;
+    if (out_unreachable) *out_unreachable = clamped_far;
+    if (out_residual_cm) *out_residual_cm = length(world[ha_b].position - end_goal);
     return true;
+}
+
+inline bool solve_two_bone_arm_ik(
+    Transform* local, Transform* world, const short* parents,
+    int cl_b, int up_b, int fo_b, int ha_b, V3 wrist_goal, float blend_w, const Config& cfg) {
+    // Passive hand magnet pre-blends wrist_goal before calling, so pass blend_w=1 for goal position
+    // while keeping clavicle scaling tied to the caller's reach weight.
+    Config c = cfg;
+    c.clav_max_deg *= std::clamp(blend_w, 0.f, 1.f);
+    return solve_two_bone_limb_ik(local, world, parents, cl_b, up_b, fo_b, ha_b, wrist_goal, 1.f, c);
+}
+
+inline V3 compute_palm_vector(const Transform* w, int cnt, const int* mp, int hand_side) {
+    if (!w || !mp || hand_side < 0 || hand_side > 1) return {};
+    const int up = mp[7 + 4 * hand_side], fo = mp[8 + 4 * hand_side], ha = mp[9 + 4 * hand_side];
+    if (up < 0 || fo < 0 || ha < 0 || up >= cnt || fo >= cnt || ha >= cnt) return {};
+    V3 kn_sum{}; int kn_cnt = 0;
+    const int fbase = 22 + 15 * hand_side;
+    for (int fi = 0; fi < 5; ++fi) {
+        const int kb = mp[fbase + fi * 3];
+        if (kb > 0 && kb < cnt) {
+            const V3 rel = w[kb].position - w[ha].position;
+            const float rl = length(rel);
+            if (rl > 1.5f && rl < 14.f) { kn_sum = kn_sum + rel; ++kn_cnt; }
+        }
+    }
+    if (kn_cnt > 0) return kn_sum * (0.68f / float(kn_cnt));
+    const float arm_len = length(w[fo].position - w[up].position) + length(w[ha].position - w[fo].position);
+    const float off = std::clamp(arm_len * 0.11f, 4.5f, 7.2f);
+    return unit(w[ha].position - w[fo].position) * off;
 }
 
 inline Stats apply(
@@ -161,7 +205,8 @@ inline Stats apply(
     const short* my_parents, const int* my_mapped,
     const Transform* peer_world, int peer_model, int peer_count,
     const int* peer_mapped,
-    float fade, const Config& cfg = {}) {
+    float fade, const Config& cfg = {},
+    const float* my_hand_weight = nullptr, const float* peer_hand_weight = nullptr) {
     Stats st{};
     if (fade <= 0.001f || my_model < 0 || peer_model < 0 || !my_parents || !my_mapped || !peer_mapped) return st;
     (void)my_count; (void)peer_count;
@@ -228,7 +273,10 @@ inline Stats apply(
             st.min_after_cm = std::min(st.min_after_cm, c.d);
             continue;
         }
-        const float w = smooth_weight((cfg.enter_cm - c.d) / (cfg.enter_cm - cfg.full_cm)) * fade;
+        const float mw = my_hand_weight ? std::clamp(my_hand_weight[c.i], 0.f, 1.f) : 1.f;
+        const float pw = peer_hand_weight ? std::clamp(peer_hand_weight[c.j], 0.f, 1.f) : 1.f;
+        const float pair_allow = std::min(mw, pw);
+        const float w = smooth_weight((cfg.enter_cm - c.d) / (cfg.enter_cm - cfg.full_cm)) * fade * pair_allow;
         if (w <= 0.001f) continue;
 
         const V3 dir = (pe[c.j].palm - me[c.i].palm) * (1.f / c.d);

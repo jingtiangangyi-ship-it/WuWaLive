@@ -2,12 +2,19 @@
         std::string name;
         int count{1};
         std::array<MmdPanel,3> groups{};
+        std::string editId;
+        uint64_t editSaveGen{0};
+        wuwa_live_timeline::TimelineEdit edit{};
+        wuwa_live_timeline::TimelineEdit savedEdit{};
+        wuwa_live_timeline::TimelineHistory editHistory{};
     };
     enum class ProjectSidePane { None, Roles, Stage, Camera, Library, Settings };
 
     std::vector<MmdProject> projects_;
     std::vector<MmdProject> savedProjects_;
-    int project_{},group_{};
+    int project_{},group_{},playingProject_{-1};
+    std::array<std::shared_ptr<const wuwa_live_timeline::TimelineEdit>,2> retiredTimelineEdits_{};
+    size_t retiredTimelineIdx_{};
     bool projectReadError_{},projectWriteError_{};
     ProjectSidePane projectSidePane_{ProjectSidePane::None};
     wuwa_live_mmd::CacheStats cacheStats_{};
@@ -57,9 +64,20 @@
         return text+"…";
     }
 
+    void publish_timeline_edit(int idx){
+        if(idx<0||idx>=int(projects_.size()))return;
+        auto snap=projects_[idx].edit.empty()
+            ? std::shared_ptr<const wuwa_live_timeline::TimelineEdit>{}
+            : std::make_shared<const wuwa_live_timeline::TimelineEdit>(projects_[idx].edit);
+        auto prev=wuwa_live_dance::player.publish_timeline_edit(std::move(snap));
+        // Keep previous snapshot briefly on UI thread so old versions deallocate off the animation thread.
+        retiredTimelineEdits_[retiredTimelineIdx_]=std::move(prev);
+        retiredTimelineIdx_=(retiredTimelineIdx_+1)%retiredTimelineEdits_.size();
+    }
+
     static std::string serialize_one_project(const MmdProject& p){
         std::ostringstream out;
-        out<<std::quoted(p.name)<<' '<<p.count<<'\n';
+        out<<std::quoted(p.name)<<' '<<p.count<<' '<<std::quoted(p.editId)<<' '<<p.editSaveGen<<'\n';
         for(int k=0;k<(p.count+1)/2;++k){
             const auto& m=p.groups[k];
             const auto& f=m.source;
@@ -92,6 +110,7 @@
 
     bool is_project_dirty(int idx) const {
         if(idx<0||idx>=int(projects_.size())||idx>=int(savedProjects_.size()))return false;
+        if(projects_[idx].edit!=projects_[idx].savedEdit)return true;
         if(idx==project_){
             MmdProject live=projects_[idx];
             live.count=std::clamp(std::max(live.count,group_*2+mmd_.dancers),1,6);
@@ -104,12 +123,15 @@
     bool write_saved_projects_disk(){
         if(projectReadError_||savedProjects_.empty())return false;
         std::ostringstream out;
-        out<<"WLP2 "<<savedProjects_.size()<<' '<<std::clamp(project_,0,int(savedProjects_.size())-1)<<'\n';
+        out<<"WLP3 "<<savedProjects_.size()<<' '<<std::clamp(project_,0,int(savedProjects_.size())-1)<<'\n';
         for(const auto& p:savedProjects_)out<<serialize_one_project(p);
         const auto text=out.str();
         auto dest=projects_file();
         std::error_code ec;
         std::filesystem::create_directories(dest.parent_path(),ec);
+        auto bak=dest;bak+=L".bak";
+        if(std::filesystem::is_regular_file(dest,ec))
+            std::filesystem::copy_file(dest,bak,std::filesystem::copy_options::overwrite_existing,ec);
         auto tmp=dest;tmp+=L".tmp";
         std::ofstream file(tmp,std::ios::binary|std::ios::trunc);
         file<<text;
@@ -118,30 +140,82 @@
         return !projectWriteError_;
     }
 
-    void save_project_index(int idx,bool zh,bool silent=false){
-        if(idx<0||idx>=int(projects_.size()))return;
+    bool save_project_index(int idx,bool zh,bool silent=false){
+        if(idx<0||idx>=int(projects_.size()))return false;
         remember_group();
+        auto& proj=projects_[idx];
+        if(proj.edit.readOnlyUnsupported){
+            if(!silent)project_toast(zh?"精修文件含不支持记录，禁止覆盖保存":"Unsupported edit records; overwrite blocked");
+            return false;
+        }
+        const bool needWle=(!proj.edit.empty())||(!proj.editId.empty()&&(proj.edit!=proj.savedEdit||proj.editSaveGen==0));
+        std::string targetEditId=proj.editId;
+        uint64_t targetGen=proj.editSaveGen;
+        bool wroteWle=false,hadPrevWle=false;
+        if(needWle){
+            if(targetEditId.empty())targetEditId=wuwa_live_timeline::generate_edit_id();
+            targetGen=(std::max)(proj.editSaveGen,proj.edit.saveGen)+1ull;
+            const auto wst=wuwa_live_timeline::write_wle_atomic(
+                wuwa_live_dance::directory,targetEditId,proj.edit,targetGen,hadPrevWle);
+            if(wst!=wuwa_live_timeline::WleStatus::Ok){
+                projectWriteError_=true;
+                if(!silent)project_toast(zh?"精修文件保存失败，已保留内存编辑":"Failed to save .wle edit file");
+                return false;
+            }
+            wroteWle=true;
+        }
         if(savedProjects_.size()!=projects_.size())savedProjects_=projects_;
-        savedProjects_[idx]=projects_[idx];
+        const MmdProject prevSaved=savedProjects_[idx];
+        const std::string prevEditId=proj.editId;
+        const uint64_t prevGen=proj.editSaveGen;
+        proj.editId=targetEditId;
+        proj.editSaveGen=targetGen;
+        proj.edit.saveGen=targetGen;
+        savedProjects_[idx]=proj;
+        savedProjects_[idx].savedEdit=proj.edit;
+        savedProjects_[idx].editHistory.clear();
         savedProjects_[idx].groups[0].last.reset();
         const bool ok=write_saved_projects_disk();
-        if(!silent){
-            if(ok)project_toast(zh?("已保存「"+projects_[idx].name+"」"):("Saved "+projects_[idx].name));
-            else project_toast(zh?"保存失败，请检查文件权限":"Save failed");
+        if(!ok){
+            if(wroteWle)wuwa_live_timeline::rollback_wle_after_index_fail(wuwa_live_dance::directory,targetEditId,hadPrevWle);
+            proj.editId=prevEditId;
+            proj.editSaveGen=prevGen;
+            proj.edit.saveGen=prevGen;
+            savedProjects_[idx]=prevSaved;
+            if(!silent)project_toast(zh?"保存失败，请检查文件权限":"Save failed");
+            return false;
         }
+        proj.savedEdit=proj.edit;
+        if(!silent)project_toast(zh?("已保存「"+proj.name+"」"):("Saved "+proj.name));
+        return true;
     }
 
     void revert_project_index(int idx,bool zh){
         if(idx<0||idx>=int(projects_.size())||idx>=int(savedProjects_.size()))return;
-        // Preserve live stage slot assignments while restoring saved project metadata & tracks
+        // Preserve live stage slot assignments while restoring saved project metadata, tracks, and .wle edit.
         std::array<std::array<int,2>,3> liveSlots{};
         for(int g=0;g<3;++g)for(int s=0;s<2;++s)liveSlots[g][s]=projects_[idx].groups[g].slots[s];
         projects_[idx]=savedProjects_[idx];
         for(int g=0;g<3;++g)for(int s=0;s<2;++s)projects_[idx].groups[g].slots[s]=liveSlots[g][s];
+        projects_[idx].editHistory.clear();
+        if(!projects_[idx].editId.empty()){
+            wuwa_live_timeline::TimelineEdit diskEdit{};
+            const auto st=wuwa_live_timeline::load_wle_for_project(
+                wuwa_live_dance::directory,projects_[idx].editId,projects_[idx].editSaveGen,diskEdit);
+            if(st==wuwa_live_timeline::WleStatus::Ok||st==wuwa_live_timeline::WleStatus::RecoveredFromBackup||
+               st==wuwa_live_timeline::WleStatus::ReadOnlyUnsupported){
+                projects_[idx].edit=diskEdit;
+                projects_[idx].savedEdit=diskEdit;
+            }
+        }else{
+            projects_[idx].edit={};
+            projects_[idx].savedEdit={};
+        }
         if(idx==project_){
             const int maxG=(projects_[idx].count-1)/2;
             activate_project(idx,std::min(group_,maxG));
         }
+        if(idx==playingProject_)publish_timeline_edit(idx);
         project_toast(zh?"已还原到上次保存":"Reverted to saved version");
     }
 
@@ -168,11 +242,16 @@
 
     bool read_projects(std::istream& input){
         int count=0;std::string version;
-        if(!(input>>version>>count>>project_)||(version!="WLP1"&&version!="WLP2")||count<1||project_<0||project_>=count)return false;
-        const bool v2=version=="WLP2";
+        if(!(input>>version>>count>>project_)||(version!="WLP1"&&version!="WLP2"&&version!="WLP3")||count<1||project_<0||project_>=count)return false;
+        const bool v2=(version=="WLP2"||version=="WLP3");
+        const bool v3=(version=="WLP3");
         for(int i=0;i<count;++i){
             MmdProject p;
             if(!(input>>std::quoted(p.name)>>p.count)||p.count<1||p.count>6||p.name.size()>=128)return false;
+            if(v3){
+                if(!(input>>std::quoted(p.editId)>>p.editSaveGen))return false;
+                if(!p.editId.empty()&&!wuwa_live_timeline::valid_edit_id(p.editId))return false;
+            }
             for(int k=0;k<(p.count+1)/2;++k){
                 auto& m=p.groups[k];
                 m.dancers=std::min(2,p.count-2*k);
@@ -219,6 +298,17 @@
             for(int i=1;i<=4;++i)projects_.push_back({"项目 "+std::to_string(i)});
             project_=0;
         }
+        bool recoveredAny=false,missingAny=false;
+        for(auto& p:projects_){
+            if(p.editId.empty())continue;
+            const auto st=wuwa_live_timeline::load_wle_for_project(
+                wuwa_live_dance::directory,p.editId,p.editSaveGen,p.edit);
+            if(st==wuwa_live_timeline::WleStatus::RecoveredFromBackup)recoveredAny=true;
+            else if(st==wuwa_live_timeline::WleStatus::MissingFile)missingAny=true;
+            p.savedEdit=p.edit;
+        }
+        if(recoveredAny)project_toast("已按上次保存代次恢复精修文件");
+        else if(missingAny)project_toast("部分项目精修文件丢失，已按原动作打开");
         savedProjects_=projects_;
         activate_project(project_,0);
         if(!loaded&&!projectReadError_)write_saved_projects_disk();
@@ -303,6 +393,8 @@
                 dgRef.changes[10].clear();dgRef.changes[11].clear();
             }
         }
+        p.edit.duplicate_actor(srcIdx,dstIdx);
+        if(project_==playingProject_)publish_timeline_edit(project_);
         activate_project(project_,dg);
         mmd_.editSide=ds;
         projectSidePane_=ProjectSidePane::Roles;
@@ -359,6 +451,8 @@
             }
             --p.count;
         }
+        p.edit.remove_actor(idx);
+        if(project_==playingProject_)publish_timeline_edit(project_);
         const int nextGroup=std::min(group_,(p.count-1)/2);
         activate_project(project_,nextGroup);
         mmd_.editSide=std::clamp(mmd_.editSide,0,mmd_.dancers-1);
@@ -461,38 +555,13 @@
         ++p.count;
         const int ng=nextIdx/2,ns=nextIdx%2;
         if(ns==0&&ng>0){
-            const auto& g0=p.groups[0];
-            const bool hasBase=!g0.source.empty()||!g0.album.empty()||(!g0.changes[0].empty()&&g0.changes[0]!="-");
-            if(hasBase){
-                auto& g=p.groups[ng];
-                g=g0;
-                g.dancers=1;
-                g.slots[0]=-1;g.slots[1]=-1;
-                g.mirror[0]=false;g.mirror[1]=false;
-                g.placementMode=1;
-                g.cameraSide=0;g.audioSide=0;g.editSide=0;
-                g.body[1]=g.face[1]=g.lip[1]=g.gaze[1]=-1;
-                for(int k:{1,5,7,9,10,11})g.changes[k].clear();
-                g.last.reset();g.library.reset();g.physics.clear();g.loadedPhysics=false;
-            }
+            p.groups[ng]=MmdPanel{};
         }else if(ns==1){
             auto& g=p.groups[ng];
             g.dancers=2;
             if(g.changes[1]=="-")g.changes[1].clear();
-            // If side 0 already has a motion and side 1 has none, inherit side 0 motion with ownStage!
-            if(!g.source.empty()&&g.body[0]>=0&&g.body[1]<0&&g.changes[1].empty()){
-                g.body[1]=g.source.bodies.size()>1?1:g.body[0];
-                if(g.body[1]==g.body[0]&&g.placementMode==0)g.placementMode=1;
-            }else if(g.source.empty()&&g.changes[1].empty()){
-                const auto* sel=mmd_.library?[&]()->const wuwa_live_dance::Entry*{
-                    for(const auto& e:mmd_.library->library)if(e.folder==g.album)return &e;
-                    return nullptr;
-                }():nullptr;
-                if((sel&&sel->dancers==1)||(!g.changes[0].empty()&&g.changes[0]!="-")){
-                    copy_lead_to_group_side(g,g,1);
-                    if(g.placementMode==0)g.placementMode=1;
-                }
-            }
+            if(!g.source.empty()&&g.source.bodies.size()>1&&g.body[1]<0&&g.changes[1].empty())
+                g.body[1]=1;
             g.changes[10].clear();
             g.changes[11].clear();
         }
@@ -731,6 +800,30 @@
         ImGui::EndDisabled();
     }
 
+    void draw_duet_placement(float w,bool zh,bool locked){
+        namespace ui=wuwa_live_ui;
+        auto& m=mmd_;
+        const bool ownNow=m.resolved_own_stage();
+        const float half=(w-6.f)*.5f;
+        ImGui::BeginDisabled(locked);
+        if(ui::choice(zh?"舞台站位":"Own spots",ownNow,{half,27.f})){
+            m.placementMode=1;
+            wuwa_live_dance::player.keepStagePlacement.store(true);
+            remember_group();
+            project_toast(zh?"舞台站位：分开跳不重合":"Own spots: no overlap");
+        }
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"两人按各自摆放位置独立起舞，跳同一支舞不会重合":"Each dancer dances at their own spot");
+        ImGui::SameLine(0,6);
+        if(ui::choice(zh?"VMD 原站位":"VMD positions",!ownNow,{half,27.f})){
+            m.placementMode=2;
+            wuwa_live_dance::player.keepStagePlacement.store(false);
+            remember_group();
+            project_toast(zh?"VMD 原站位：适配双人舞":"VMD positions for duets");
+        }
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"两人对齐同一原点，适合探戈/牵手等双人编舞":"Align pair to one origin for duets");
+        ImGui::EndDisabled();
+    }
+
     void draw_project_side_stage(const wuwa_live_duo::ActorStage& stage,uint64_t texture,bool zh,bool locked){
         namespace ui=wuwa_live_ui;
         namespace duo=wuwa_live_duo;
@@ -745,25 +838,7 @@
 
         // 1. Formation mode: Own stage vs Shared origin (only relevant for 2-actor duets; 3-6 actors always use own spots)
         if(p.count==2){
-            const bool ownNow=m.resolved_own_stage();
-            const float half=(w-6.f)*.5f;
-            ImGui::BeginDisabled(locked);
-            if(ui::choice(zh?"各自站位":"Own spots",ownNow,{half,27.f})){
-                m.placementMode=1;
-                wuwa_live_dance::player.keepStagePlacement.store(true);
-                remember_group();
-                project_toast(zh?"各自站位：分开跳不重合":"Own spots: no overlap");
-            }
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"两人按各自摆放位置独立起舞，跳同一支舞不会重合":"Each dancer dances at their own spot");
-            ImGui::SameLine(0,6);
-            if(ui::choice(zh?"合拍原点":"Shared origin",!ownNow,{half,27.f})){
-                m.placementMode=2;
-                wuwa_live_dance::player.keepStagePlacement.store(false);
-                remember_group();
-                project_toast(zh?"合拍原点：适配双人舞":"Shared origin for duets");
-            }
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"两人对齐同一原点，适合探戈/牵手等双人编舞":"Align pair to one origin for duets");
-            ImGui::EndDisabled();
+            draw_duet_placement(w,zh,locked);
         }else if(p.count>=3){
             ui::muted(zh?"多人同台自动按各自站位独立起舞":"Multi-actor projects always dance at each actor's own spot");
         }
@@ -1115,7 +1190,20 @@
                             remember_group();
                             MmdProject copy=projects_[i];
                             copy.name+=zh?" 副本":" Copy";
+                            copy.editHistory.clear();
                             for(auto& g:copy.groups){g.slots[0]=g.slots[1]=-1;g.last.reset();g.library.reset();}
+                            if(!copy.editId.empty()||!copy.edit.empty()){
+                                copy.editId=wuwa_live_timeline::generate_edit_id();
+                                copy.editSaveGen=1ull;
+                                copy.edit.saveGen=1ull;
+                                bool hadPrev=false;
+                                if(wuwa_live_timeline::write_wle_atomic(
+                                       wuwa_live_dance::directory,copy.editId,copy.edit,1ull,hadPrev)==wuwa_live_timeline::WleStatus::Ok){
+                                    copy.savedEdit=copy.edit;
+                                }else{
+                                    copy.editId.clear();copy.editSaveGen=0;
+                                }
+                            }
                             projects_.push_back(copy);
                             savedProjects_.push_back(copy);
                             activate_project(int(projects_.size())-1,0);
@@ -1298,6 +1386,8 @@
                 ImGui::EndDisabled();
             }
 
+            if(p.count==2)draw_duet_placement(ImGui::GetContentRegionAvail().x,zh,locked);
+            else if(p.count>2)ui::muted(zh?"未指定动作的演员自动跟随 1 号":"Unassigned motions follow #1");
             if(!projectNotice_.empty()&&GetTickCount64()<projectNoticeUntil_){
                 ImGui::PushStyleColor(ImGuiCol_Text,ui::accent_col());
                 ui::FontScope nf(12);
@@ -1332,13 +1422,11 @@
             ImGui::SameLine(0,6);
             ImGui::BeginDisabled(locked);
             if(ui::choice(zh?"批量导入":"Import",false,{74.f,26.f})){
-                m.requested=m.dancers;
-                mm::Request req;req.task=mm::Task::Pick;
-                m.submit(std::move(req));
+                browse_motion(-1);
             }
             ImGui::EndDisabled();
             ImGui::PopStyleVar();
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"打开系统文件窗口选择 ZIP 或 VMD（自动识别动作/表情/口型/视线/镜头/音乐）":"Open system file picker for ZIP or VMD");
+            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",zh?"在 F11 内选择 ZIP 或 VMD（自动识别动作/表情/口型/视线/镜头/音乐）":"Open system file picker for ZIP or VMD");
 
             const int actorIdx=group_*2+side;
             const auto& leadGroup=(group_==0)?m:p.groups[0];
@@ -1372,7 +1460,10 @@
 
                 std::string shown;
                 bool isAuto=false,isEmpty=false;
-                if(isShare){
+                if(r.row==0&&follows_lead(m,side,actorIdx)){
+                    shown=(zh?"跟随 1 号 · ":"Follow #1 · ")+mmd_filename(leadGroup.changes[0].empty()?leadData[0]:leadGroup.changes[0]);
+                    isAuto=true;
+                }else if(isShare){
                     const int leadIdx=r.row==1?2:3;
                     const std::string leadVal=mmd_filename(leadGroup.changes[leadIdx].empty()?leadData[leadIdx]:(leadGroup.changes[leadIdx]=="-"?"":leadGroup.changes[leadIdx]));
                     shown=(zh?"自动共用 1 号":"Use #1");
@@ -1432,10 +1523,7 @@
                     ImGui::TextDisabled("%d %s · %s",actorIdx+1,zh?"号":"#",zh?r.zhLbl:r.enLbl);
                     ImGui::Separator();
                     if(ImGui::Selectable(zh?"从电脑选择文件…":"Choose file from disk...")){
-                        mm::Request req;req.task=mm::Task::Pick;
-                        req.selection=std::string("track\n")+"BBCAFFLLGGCA"[r.idx];
-                        m.pendingTrack=r.idx;
-                        m.submit(std::move(req));
+                        browse_motion(r.idx);
                     }
                     if(p.count==2&&side==1&&(r.row==1||r.row==3)){
                         char sh[48]{};

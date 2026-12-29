@@ -703,7 +703,8 @@ public:
         draw_content(language,status,wuwa_live_settings::store.get().enabled&&status.host_ready&&status.in_world&&!status.faulted&&schema_.matches(status));
     }
     static bool has_live_morph(int model,size_t k){
-        return model>=0&&wuwa_live_preview::shapes[model][k].count>0;
+        return model>=0&&model<int(std::size(wuwa_live_preview::shapes))&&
+            k<wuwa_live_pose::FaceWeights{}.size()&&wuwa_live_preview::shapes[model][k].count>0;
     }
     bool bind_cast(int slot_session,int model,int role){
         using namespace wuwa_live_pose;

@@ -480,7 +480,7 @@ struct ActorStage {
         }
         return (i==lead&&(nativeCast&1))||(i==reply&&(nativeCast&2));
     }
-    bool play_mmd_ensemble(std::shared_ptr<const wuwa_live_dance::Ensemble> ens,int lens){
+    bool play_mmd_ensemble(std::shared_ptr<const wuwa_live_dance::Ensemble> ens,int lens,bool startPaused=false){
         if(hand||!ens||ens->count<=0||ens->count>max_actors||!ens->primaryClip)return false;
         bool used[max_actors]{};
         for(int k=0;k<ens->count;++k){
@@ -506,9 +506,18 @@ struct ActorStage {
         for(int k=0;k<castCount;++k)castSlots[k]=ens->members[k].stageSlot;
         lead=castSlots[0];
         reply=castCount>=2?castSlots[1]:castSlots[0];
-        wuwa_live_dance::player.start_ensemble(std::move(ens));
+        std::array<wuwa_live_dance::cinematography::Placement,wuwa_live_dance::max_cast> marks{};
+        for(int k=0;k<castCount;++k){
+            const auto& actor=actors[castSlots[k]];
+            marks[k]={actor.forward,actor.side,actor.height,actor.yaw};
+        }
+        auto plan=std::make_shared<wuwa_live_dance::cinematography::Programs>();
+        plan->cinema=wuwa_live_dance::plan_performance(*ens,marks);
+        plan->mv=wuwa_live_dance::plan_mmd(*ens,marks);
+        wuwa_live_dance::player.start_ensemble(std::move(ens),std::move(plan));
         pair_error.clear();
-        kind=Duet;hand=1;
+        wuwa_live_dance::player.paused=startPaused;
+        kind=Duet;hand=startPaused?2:1;
         for(int k=0;k<castCount;++k)publish(castSlots[k]);
         return true;
     }

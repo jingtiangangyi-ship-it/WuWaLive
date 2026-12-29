@@ -83,7 +83,22 @@ int number(ifstream& f) { int a = 0; f.read(reinterpret_cast<char*>(&a), 4); ret
 
 struct Mesh { vector<Node> tree; vector<int> ids; vector<Face> faces; };
 struct HairLink { int a, b; float len; };
+// Zero exposure for unknown rigs or ambiguous native groups.
+void load_exposure(bool& hasTailPose, int model, const vector<Bone>& bones, vector<unsigned char>& out) {
+    out.assign(bones.size(), 0);
+    uint64_t signature = 14695981039346656037ull;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(bones.data());
+    for (size_t j = 0; j < bones.size() * sizeof(Bone); ++j)
+        signature = (signature ^ bytes[j]) * 1099511628211ull;
+    // The calibrated seven-link chain is specific to this exact mesh and bind rig.
+    hasTailPose = model == 75 && bones.size() == 376 && signature == 16195812458803240086ull;
+    switch (model) {
+#include "air_weights.inl"
+    }
+}
 struct Asset {
+    bool hasTailPose = false;
+    vector<unsigned char> exposure;
     int id{}, N{};
     Q basis{};
     vector<Bone> b;
@@ -92,9 +107,11 @@ struct Asset {
     vector<Point> pts;
     Mesh mesh[8];
     vector<int> ids, group[8];
+    bool skirt = false;
     vector<Q> motion;
     vector<V> root;
-    vector<float> span;
+    vector<float> span, edgeScale;
+    vector<unsigned char> shoulder, tail, panel, seam, brim, under_brim;
     vector<HairLink> hair_links;
     vector<int> back_chest;
     vector<float> back_y_allow;
@@ -108,9 +125,31 @@ struct Asset {
             throw runtime_error("XPA header mismatch");
         int ne = number(f), nc = number(f), nv = number(f);
         readv(f, b, N); readv(f, edges, ne); readv(f, caps, nc); readv(f, pts, nv);
+        // Lateral constraints share a frozen pose within each Jacobi pass.
+        // Keep two ordinary neighbours at full weight, average dense fans
+        // and scale the displacement budget down for short lever arms.
+        edgeScale.assign(N, 0.f);
+        for (const auto& e : edges) {
+            const int i = b[e.a].p, j = b[e.b].p;
+            if (i == j) continue;
+            if (b[i].k == b[e.a].k) edgeScale[i] += 1.f;
+            if (b[j].k == b[e.a].k) edgeScale[j] += 1.f;
+        }
+        for (int i = 0; i < N; ++i) {
+            const int k = b[i].k;
+            if (k == 2 || k == 3 || k == 5 || k == 6)
+                edgeScale[i] = min(1.f, b[i].tip.len() / 4.f) * (1.f / max(1.f, edgeScale[i] - 1.f));
+            else
+                edgeScale[i] = 1.f;
+        }
         for (auto& m : mesh) {
             int h = number(f), j = number(f), k = number(f);
             readv(f, m.tree, j); readv(f, m.ids, k); readv(f, m.faces, h);
+        }
+        load_exposure(hasTailPose, id, b, exposure);
+        if (hasTailPose) {
+            // Use the continuing segment, not an average with coincident skin pivots.
+            for (int j = 350; j < 357; ++j) b[j].tip = b[j + 1].x - b[j].x;
         }
         span.assign(N, 0.f);
         ids.clear();
@@ -128,6 +167,28 @@ struct Asset {
             int p = b[j].p;
             if (p >= 0 && b[p].k == b[j].k) span[j] = span[p];
         }
+        shoulder.assign(pts.size(), 0);
+        for (size_t i = 0; i < pts.size(); ++i) {
+            if (pts[i].k != 3 && pts[i].k != 5 && pts[i].k != 6) continue;
+            for (const auto& c : caps) {
+                if (c.j != 8 && c.j != 12 && c.j != 9 && c.j != 13) continue;
+                const V axis = c.b - c.a, rel = pts[i].x - c.a;
+                const float t = clamp(rel.dot(axis) / max(.0001f, axis.sq()), 0.f, 1.f);
+                if ((rel - axis * t).len() < c.r + t * (c.s - c.r) + 6.f) {
+                    shoulder[i] = 1;
+                    break;
+                }
+            }
+        }
+        // Layer 2 also contains single dangling accessories. Only panels
+        // rooted on both sides of the pelvis should straddle the thighs.
+        bool left = false, right = false;
+        for (int j : group[2]) {
+            if (b[j].p >= 0 && b[b[j].p].k == 2) continue;
+            left |= b[j].x.x < -1.f;
+            right |= b[j].x.x > 1.f;
+        }
+        skirt = left && right;
         // Auto-discover back-hair curtain cohesion links + torso forward-barrier purely from bind geometry
         // (zero per-character hardcoding!). Prevents back hair from sweeping forward across neck/chest/face
         // while preserving front-draped shoulder locks (like M24's front twin braids) untouched.
@@ -139,6 +200,66 @@ struct Asset {
             while (b[r].p >= 0 && b[b[r].p].k == b[j].k) r = b[r].p;
             return r;
         };
+        // Classify by bind shape. Props share the same layer as short ribbons.
+        tail.assign(N, 0);
+        panel.assign(N, 0);
+        seam.assign(N, 0);
+        brim.assign(N, 0);
+        under_brim.assign(N, 0);
+        vector<int> children(N), forks(N);
+        for (int j = 0; j < N; ++j)
+            if (b[j].p >= 0 && b[b[j].p].k == b[j].k) ++children[b[j].p];
+        for (int j : group[1]) {
+            int r = chain_root(j);
+            if (children[j] >= 3) ++forks[r];
+            V offset = b[j].x - b[r].x;
+            if (offset.y < -55.f && fabsf(offset.z) < -.5f * offset.y)
+                tail[r] = 1;
+        }
+        for (int j : group[1]) {
+            int r = chain_root(j);
+            tail[j] = tail[r] && forks[r] > 0;
+        }
+        // A sleeve with repeated three-way forks is a fabric panel. Pulling each
+        // transverse rib independently towards gravity rolls the panel inward.
+        for (int k : {5, 6}) {
+            for (int j : group[k]) if (children[j] >= 3) ++forks[chain_root(j)];
+            for (int j : group[k]) {
+                int r = chain_root(j);
+                // Compact single-stem sleeves only. Long drapes need free fall.
+                // A second support at the cuff does not turn the ribs into ribbons.
+                seam[j] = children[r] == 2 && forks[r] >= 2 && b[r].tip.z < -3.f;
+                panel[j] = children[r] == 1 && forks[r] >= 2 && span[r] < 45.f;
+            }
+        }
+        // Shoulder yokes start up the back and split across both shoulders.
+        // Use bind height so short side branches stay supported regardless of depth.
+        for (int j : group[3]) {
+            int r = chain_root(j);
+            if (children[r] >= 3 && b[r].tip.z > 3.f && span[r] > 30.f &&
+                b[j].x.z > b[r].x.z - 5.f) seam[j] = 1;
+        }
+        // Keep the crown fixed. Only the downward, radial supports of a wide
+        // brim may flex. They stay on the body BVH for hair contacts.
+        for (int j : group[0]) {
+            int head = b[j].p;
+            if (head < 0 || children[j] < 4 || b[j].x.z < b[head].x.z + 6.f) continue;
+            if (none_of(group[4].begin(), group[4].end(), [&](int h){ return b[h].p == head; })) continue;
+            int spokes = 0;
+            for (int h : group[0]) if (b[h].p == j) {
+                V v = b[h].x - b[j].x;
+                if (v.z < -3.f && v.x * v.x + v.y * v.y > 36.f && children[h]) ++spokes;
+            }
+            if (spokes != children[j]) continue;
+            for (int h : group[4]) {
+                int r = chain_root(h);
+                if (b[r].p == head && b[h].x.z > b[head].x.z + 3.f) under_brim[h] = 1;
+            }
+            for (int h : group[0]) if (b[h].p == j) {
+                brim[h] = 1;
+                ids.push_back(h);
+            }
+        }
         const auto& hids = group[4];
         vector<float> chain_max_y(N, -1e6f);
         for (int j : hids) {
@@ -238,12 +359,21 @@ struct Asset {
 
 V lo(V a, V b) { return {min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)}; }
 V hi(V a, V b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
+bool flowing_cloth(const Asset& a, int j) {
+    const int k = a.b[j].k;
+    if (a.tail[j] || a.under_brim[j] || a.brim[j]) return false;
+    return k == 2 || k == 3 || k == 5 || k == 6 ||
+           (k == 1 && a.exposure[j] && a.span[j] >= 18.f);
+}
+
 struct Box { V a, b; };
 struct TriCache { V o, u, v, n; float sq = 0.f, inv_sq = 0.f, sign = 1.f; };
 struct Hit { V n; float pen = 0; void add(V v, float h) { if (h > pen) { n = v; pen = h; } } };
 struct State {
-    V x, tip, old, vel, d, push, torque, ref, base, prev, anchorVel, contactN;
+    V x, tip, old, vel, d, push, torque, predicted, base, prev, anchorVel, contactN;
     Q g, skin, local, guide;
+    V airVelocity;
+    float motion = 0.f, yawRate = 0.f, drape = 0.f;
     float m[12]{1,0,0,0, 0,1,0,0, 0,0,1,0};
     float mass = 0, upright = 1.f; bool contact = false;
     V map(V v) const {
@@ -268,6 +398,28 @@ struct World {
     Q p_to_me{{0, 0, 0}, 1.f}, me_to_p{{0, 0, 0}, 1.f};
     bool has_partner_xform = false;
     bool first = true;
+    float travelSpeed = 0.f, turnWeight = 0.f;
+    Q tailBend[7];
+    void updateTailPose(V rootVelocity) {
+        const float speed = sqrtf(rootVelocity.x * rootVelocity.x + rootVelocity.y * rootVelocity.y);
+        travelSpeed += (min(speed, 480.f) - travelSpeed) * .032f;
+        // Approximate sagittal directions measured on additive Stand1 / Walk_F / Run_F.
+        // Keep lateral motion live. Never integrate accumulated yaw into the target.
+        constexpr float stand[] = {53, 66, 77, 75, 69, 40, 11};
+        constexpr float walk[] = {32, 54, 56, 37, 18, -1, -21};
+        constexpr float run[] = {22, 34, 48, 43, 28, -16, -59};
+        const float spin = clamp((fabsf(s[2].yawRate) - 1.2f) / 4.2f, 0.f, 1.f);
+        turnWeight += (spin - turnWeight) * (spin > turnWeight ? .10f : .026f);
+        const float walkMix = max(clamp(travelSpeed / 165.f, 0.f, 1.f), turnWeight * .65f);
+        const float runMix = clamp((travelSpeed - 165.f) / 255.f, 0.f, 1.f);
+        float previous = 0.f;
+        for (int i = 0; i < 7; ++i) {
+            float pitch = stand[i] + walkMix * (walk[i] - stand[i]) + runMix * (run[i] - walk[i]);
+            const float half = (pitch - previous) * .00872664626f;
+            tailBend[i] = {{sinf(half), 0, 0}, cosf(half)};
+            previous = pitch;
+        }
+    }
 
     World(const Asset& a0) : a(a0), s(a.N), pos(a.pts.size()), caps(a.caps), lam(a.edges.size()), hair_gap0(a.pts.size(), 100.f) {
         for (int k : {0, 2, 3}) {
@@ -429,14 +581,32 @@ struct World {
     }
     void body(int frame, float t, bool do_refit = true) {
         int last = max(0, frame - 1);
+        if (a.hasTailPose) updateTailPose((a.root[frame] - a.root[last]) * 60.f);
         V root = a.root[last] * (1.f - t) + a.root[frame] * t;
         for (int j = 0; j < a.N; ++j) {
             auto& b = a.b[j]; auto& u = s[j];
             if (b.k > 0 && b.k < 7 && !first) continue;
             Q local = a.motion[size_t(last) * a.N + j].mix(a.motion[size_t(frame) * a.N + j], t);
+            if (a.brim[j] && !first) {
+                // Follow the animated pose with a damped angular lag. Constrain
+                // flex to the vertical plane of this spoke, up to 2.5 degrees up and 0.57 down.
+                Q target = s[b.p].g * local;
+                Q lag = target.inv() * u.g;
+                V axis = b.g.inv().rot(V{0, 0, 1}.cross(b.tip).unit());
+                float angle = lag.v.dot(axis) * (lag.w < 0 ? -1.f : 1.f);
+                u.vel.x = .82f * u.vel.x - .025f * angle;
+                local = (local * Q{axis * clamp(angle + u.vel.x, -.0218f, .005f), 1.f}).unit();
+            }
             if (b.p < 0) { u.g = local; u.x = root + b.t; }
             else { auto& p = s[b.p]; u.g = (p.g * local).unit(); u.x = p.x + p.g.rot(a.b[b.p].scale.mul(b.t)); }
+            const Q oldSkin = u.skin;
             u.local = local; update(j);
+            if (!first) {
+                // Signed body rotation in world space, smoothed before squaring.
+                const Q delta = u.skin * oldSkin.inv();
+                const float yaw = clamp(delta.v.z * (delta.w < 0 ? -480.f : 480.f), -10.f, 10.f);
+                u.yawRate += (yaw - u.yawRate) * .10f;
+            }
             if (first) u.tip = u.x + u.skin.rot(b.tip);
         }
         V clo{1e9f, 1e9f, 1e9f}, chi{-1e9f, -1e9f, -1e9f};
@@ -456,16 +626,79 @@ struct World {
             partner_cull = {clo, chi};
         }
     }
-    void capsule(V p, V rest, Hit& hit, bool other = false, float pad = .35f, float r_scale = 1.f) const {
+    void stage_contact(int layer, float z, Hit& hit) const {
+        if (layer == 5 || layer == 6) {
+            // Do not let the sleeve rotate down through the stage while
+            // clearing the shoulder. Preserve sliding along the floor.
+            if (z < 0.f) {
+                V offset = hit.n * hit.pen;
+                offset.z = max(offset.z, min(4.f, -z));
+                hit = {offset.unit(), offset.len()};
+            }
+            return;
+        }
+        if (a.skirt && (layer == 2 || layer == 3) && z < .25f) {
+            // The deepest contact can point sideways. Preserve its lateral
+            // component while still supporting the cloth against the stage.
+            V offset = hit.n * hit.pen;
+            offset.z = max(offset.z, min(4.f, (.25f - z) * 1.15f));
+            hit = {offset.unit(), offset.len()};
+        } else if (layer >= 2 && z < -.50f) {
+            hit.add({0, 0, 1}, min(1.6f, .46f * (-.50f - z)));
+        }
+    }
+
+    // Recover the original side only while the panel overlaps the thigh.
+    // A sideways offset shortens the chord. Beyond the silhouette there
+    // is no supporting plane, even if the leg has turned underneath.
+    void thigh_support(V x, V rest, Hit& hit) const {
+        for (size_t i = 0; i < caps.size(); ++i) {
+            const Cap& leg = caps[i];
+            if (leg.j != (rest.x >= 0 ? 16.f : 20.f)) continue;
+            const V axis = leg.b - leg.a;
+            const float t = (x - leg.a).dot(axis) / max(.0001f, axis.sq());
+            if (t < 0.f || t > 1.f) continue;
+            const V rel = x - (leg.a + axis * t);
+            const float radius = leg.r + t * (leg.s - leg.r) + .12f;
+            // A low hip can start on the wrong side of the mesh. Only
+            // recover that crossing within the projected leg silhouette.
+            const float low = clamp((32.f - s[int(leg.id)].x.z) / 16.f, 0.f, 1.f);
+            const float lift = clamp((axis.unit().z + .60f) / .45f, 0.f, 1.f);
+            const float crossing = max(low, lift);
+            if (rel.sq() > radius * radius * (1.f + 3.f * low + 6.f * lift)) return;
+            const Cap& bind = a.caps[i];
+            const V d = bind.b - bind.a, v = rest - bind.a;
+            const V radial = v - d * (v.dot(d) / max(.0001f, d.sq()));
+            if (radial.sq() < 1.f || radial.len() > radius + 9.f) return;
+            const V n = s[int(leg.id)].skin.rot(radial.unit());
+            const float height = rel.dot(n);
+            if (rel.sq() - height * height >= radius * radius) return;
+            const float chord = sqrtf(max(0.f, radius * radius - rel.sq() + height * height));
+            if (height >= chord) return;
+            const float support = max(crossing, clamp((radius - rel.len()) / 2.f, 0.f, 1.f));
+            V offset = n * ((chord - height) * support);
+            offset.z = max(offset.z, min(0.f, .25f - x.z));
+            hit.add(offset.unit(), offset.len());
+            return;
+        }
+    }
+    void capsule(V p, V rest, Hit& hit, bool other = false, float pad = .35f, float r_scale = 1.f, bool fabric = false, bool thighs = false) const {
         for (size_t j = 0; j < caps.size(); ++j) {
-            auto& c = caps[j]; V d = c.b - c.a, y = p - c.a;
+            auto& c = caps[j];
+            if (thighs && c.j != 16 && c.j != 20) continue;
+            V d = c.b - c.a, y = p - c.a;
             float inv = 1.f / max(.0001f, d.sq()), t = clamp(y.dot(d) * inv, 0.f, 1.f);
             V z = y - d * t; float r = (c.r + (c.s - c.r) * t) * r_scale + pad;
             if (z.sq() >= r * r) continue;
             if (!other) {
                 auto& base = a.caps[j]; V e = base.b - base.a, w = rest - base.a;
                 float h = clamp(w.dot(e) * inv, 0.f, 1.f);
-                r -= max(0.f, (base.r + (base.s - base.r) * h) * r_scale + pad - (w - e * h).len());
+                float allowance = max(0.f, (base.r + (base.s - base.r) * h) * r_scale + pad - (w - e * h).len());
+                // Shoulder seams often start inside the proxy. Preserve their
+                // original fit but do not waive the entire radius on moving fabric.
+                if (fabric && (c.j == 8 || c.j == 12 || ((c.j == 9 || c.j == 13) && h < .5f)))
+                    allowance = min(allowance, .65f);
+                r -= allowance;
             }
             hit.add(z.unit(), r - z.len());
         }
@@ -485,16 +718,29 @@ struct World {
         if (ph.pen > 0.f) hit.add(pt2m.rot(ph.n), ph.pen);
     }
 
+    // Keep output collision corrections inside the same cone as the substeps.
+    float garment_limit(int j) const {
+        if (a.under_brim[j]) return .97815f;
+        if (a.seam[j]) {
+            const Bone& b = a.b[j];
+            if (b.k == 3) return b.depth == 0.f ? .985f : .955f;
+            return .94f - .19f * b.depth;
+        }
+        return a.b[a.b[j].p].k == a.b[j].k ? .82f : .42f;
+    }
+
     void pose(int j, bool correct) {
         auto& b = a.b[j]; auto& u = s[j]; auto& p = s[b.p];
         Q base = (p.g * b.q).unit();
+        if (a.hasTailPose && j >= 350 && j < 357)
+            base = (base * b.g.inv() * tailBend[j - 350] * b.g).unit();
         if (correct && u.mass > 0) {
             float gain = 1.f / max(1.f, u.mass);
             if (a.b[b.p].k == b.k) {
                 V delta = p.g.inv().rot(u.push * gain);
                 const float d_step = (b.k == 4) ? .03f : (b.k == 3 ? .05f : .15f);
                 const float d_max  = (b.k == 4) ? .35f : (b.k == 3 ? 1.80f : (b.k == 2 ? 1.999f : 2.199f));
-                u.d = (u.d + delta.cap(d_step)).cap(d_max);
+                u.d = (u.d + delta.cap(d_step)).cap(a.panel[j] || a.seam[j] || a.tail[j] ? .35f : d_max);
             }
             u.tip = u.tip + (u.torque * gain).cap(b.k == 3 ? .075f : .085f);
         }
@@ -507,14 +753,75 @@ struct World {
                     : (b.k == 3) ? .40f
                     : (b.k == 2) ? .45f
                     : .62f;
-        Q turn = swing(axis, u.tip - u.x, limit);
+        V direction = u.tip - u.x;
+        if (a.tail[j]) {
+            // Bound accumulated bending in pelvis space, not just each joint.
+            V rest = u.guide.rot(b.tip);
+            direction = swing(rest, direction, a.hasTailPose ? .88f : .60f).rot(rest);
+            limit = a.b[b.p].k == b.k ? .965f : .85f;
+        }
+        if (a.under_brim[j] || a.panel[j] || a.seam[j]) limit = garment_limit(j);
+        if (b.k == 2 || b.k == 3) {
+            int waist = j;
+            while (a.b[waist].p >= 0 && a.b[a.b[waist].p].k == b.k) waist = a.b[waist].p;
+            const float span = a.span[j];
+            const float settle = clamp((.99f * span - s[waist].x.z) / max(12.f, span * .37f), 0.f, 1.f);
+            if (settle > 0.f) {
+                V outward = u.guide.rot({b.tip.x, b.tip.y, 0.f});
+                outward.z = 0;
+                const float len = axis.len();
+                const float dz = clamp(.7f - u.x.z, -.76f * len, .25f * len);
+                V guide = outward.unit() * sqrtf(max(0.f, len * len - dz * dz));
+                guide.z = dz;
+                if (outward.sq() > .01f) {
+                    const float align = direction.unit().dot(guide.unit());
+                    const float bias = .008f + .20f * clamp((.52f - align) / 1.4f, 0.f, 1.f);
+                    direction = direction + (guide - direction) * (bias * settle);
+                }
+            }
+        }
+        // Preserve link length while redirecting a descending tip along the stage.
+        if ((b.k == 2 || b.k == 3 || b.k == 4 || b.k == 5 || b.k == 6) && !a.under_brim[j]) {
+            const float length = axis.len();
+            const float clearance = .35f;
+            if (length > .1f && u.x.z < length + clearance) {
+                const float minZ = min(.40f * length, clearance - u.x.z);
+                if (direction.unit().z * length < minZ) {
+                    V slide{direction.x, direction.y, 0};
+                    const V rest = u.guide.rot(b.tip);
+                    const V spread{rest.x, rest.y, 0};
+                    slide = slide + spread.unit() * max(0.f, .24f * length - slide.len());
+                    if (slide.sq() > 1e-8f) {
+                        direction = slide.unit() * sqrtf(max(0.f, length * length - minZ * minZ));
+                        direction.z = minZ;
+                    }
+                }
+            }
+        }
+        Q turn = swing(axis, direction, limit);
         u.g = (turn * base).unit(); u.local = (p.g.inv() * u.g).unit();
         update(j); u.tip = u.x + turn.rot(axis);
     }
 
-    // Pure multi-layer collision polish at output frequency:
-    // NEVER overwrites XPBD dynamics back to static bind pose or downward plumb-bob!
-    // Only projects actually penetrating vertices cleanly outward across body, skirt, outer, and partner layers.
+    // Signed pitch error in the horizontal hip frame. Average the slow
+    // bias only, so a turn can still throw the free end of a coat outward.
+    void track_drape(int j) {
+        auto& u = s[j];
+        const auto& b = a.b[j];
+        const V rest = b.tip.unit();
+        const float rear = clamp((-b.x.y - 2.f) / 6.f, 0.f, 1.f);
+        const float hanging = clamp((-rest.z - .45f) / .35f, 0.f, 1.f);
+        if (rear * hanging == 0.f || a.span[j] < 18.f) return;
+        V back = s[2].skin.rot({0, -1, 0});
+        back.z = 0.f;
+        const V dir = u.skin.rot(rest);
+        const float error = dir.dot(back.unit()) * (-rest.z) - dir.z * rest.y;
+        const float target = clamp(error, -.55f, .7f) * rear * hanging;
+        u.drape += (target - u.drape) * .025f;
+    }
+
+    // Multi-layer contact at output frequency:
+    // Remove persistent drape bias before projecting surface contacts.
     void polish(const World* partner) {
         auto fk = [&](int j) {
             auto& u = s[j]; auto& b = a.b[j]; auto& p = s[b.p];
@@ -522,30 +829,69 @@ struct World {
             u.x = p.x + p.g.rot(a.b[b.p].scale.mul(b.t + u.d));
             update(j);
         };
+        bool leg_contact = false;
+        for (const auto& c : caps)
+            if ((c.j == 16 || c.j == 20) && (c.b - c.a).unit().z > -.6f)
+                leg_contact = true;
         for (int k : {2, 3, 5, 6, 4}) {
             auto& ids = a.group[k];
             if (ids.empty()) continue;
             // Ensure FK hierarchy is synced before collision passes (preserving 100% of XPBD dynamic pose!).
-            for (int j : ids) fk(j);
-            const int passes = (k == 3 ? 4 : (k == 2 ? 5 : (k == 4 ? 1 : 4)));
-            const int stride = (k == 3 ? 2 : (k == 2 ? 4 : (k == 4 ? 4 : 5)));
-            for (int pass = 0; pass < passes; ++pass) {
+            for (int j : ids) {
+                auto& u = s[j];
+                if (u.drape != 0.f) {
+                    auto& p = s[a.b[j].p];
+                    V back = s[2].skin.rot({0, -1, 0});
+                    const V axis = back.cross({0, 0, -1}).unit();
+                    const float upright = clamp((s[2].x.z - 32.f) / 28.f, 0.f, 1.f);
+                    // Spread the correction over the train rather than
+                    // accumulating the same angle on every link.
+                    const float portion = min(.25f, a.b[j].tip.len() / a.span[j]);
+                    const float weight = portion * upright * (1.f - a.b[j].depth);
+                    const Q bend{p.g.inv().rot(axis) * (weight * u.drape), 1.f};
+                    u.local = (bend * u.local).unit();
+                }
+                fk(j);
+            }
+            const int passes = k == 2 ? (a.skirt ? 9 : 5) : k == 4 ? 1 : 4;
+            const int stride = k == 3 ? 2 : k >= 5 ? 5 : 4;
+            // Finish at the shoulder without broadening the collision shell.
+            const int seam_passes = k == 3 || k >= 5 ? 3 : 0;
+            const int leg_passes = leg_contact && (k == 2 || k == 3) ? 6 : 0;
+            for (int pass = 0; pass < passes + seam_passes + leg_passes; ++pass) {
+                const bool leg_only = pass >= passes + seam_passes;
+                const bool seam_only = pass >= passes && !leg_only;
                 for (int j : ids) { s[j].torque = s[j].push = {}; s[j].mass = 0; }
                 auto& points = a.mesh[k].ids;
-                for (int h = pass % stride; h < int(points.size()); h += stride) {
+                const int sample = leg_only ? 2 : seam_only ? 1 : stride;
+                for (int h = pass % sample; h < int(points.size()); h += sample) {
                     int idx = points[h]; auto& v = a.pts[idx]; if (v.k != k) continue;
+                    if (seam_only && !a.shoulder[idx] && k < 5) continue;
                     V x = skin(idx); Hit hit;
-                    const float cap_pad = (k == 4 ? .20f : .38f);
+                    const bool floor_only = seam_only && k >= 5 && x.z < 0.f;
+                    if (seam_only && !floor_only && (!a.shoulder[idx] || x.z < 4.f)) continue;
+                    const float cap_pad = (k == 4 ? .20f : (k == 2 ? .14f : .36f));
                     const float cap_rscale = (k == 4 ? .75f : 1.f);
-                    capsule(x, v.x, hit, false, cap_pad, cap_rscale);
-                    if (k == 4) surface(x, 0, hair_gap0[idx], hit, 2.6f, -.50f);
-                    else surface(x, 0, v.gap[0], hit, 3.6f);
-                    if (partner) partner_hit(x, *partner, hit);
-                    if (k == 3) surface(x, 2, v.gap[1], hit, 8.5f, .80f);
-                    else if (k >= 5) {
-                        surface(x, 2, v.gap[1], hit, 3.2f, .55f);
-                        surface(x, 3, v.gap[2], hit, 3.2f);
+                    if (leg_only) {
+                        // Resolve only deep, current intersections. No attraction
+                        // or offset for fabric that is sliding on the skin.
+                        capsule(x, v.x, hit, false, 0.f, 1.f, false, true);
+                        if (hit.pen < .85f) continue;
+                        hit.pen -= .55f;
+                    } else if (!floor_only) {
+                        capsule(x, v.x, hit, false, cap_pad, cap_rscale, k == 3 || k >= 5);
+                        if (k == 2 && a.skirt) thigh_support(x, v.x, hit);
+                        if (k == 4) surface(x, 0, hair_gap0[idx], hit, 2.6f, -.50f);
+                        else surface(x, 0, v.gap[0], hit, 3.6f);
+                        if (seam_only && hit.pen < .35f) continue;
+                        if (partner) partner_hit(x, *partner, hit);
+                        if (k == 3) surface(x, 2, v.gap[1], hit, 6.f, .16f);
+                        else if (k >= 5) {
+                            surface(x, 2, v.gap[1], hit, 3.2f, .55f);
+                            surface(x, 3, v.gap[2], hit, 3.2f);
+                        }
                     }
+                    stage_contact(k, x.z, hit);
                     if (hit.pen <= 0) continue;
                     for (int m = 0; m < 8; ++m) if (v.w[m]) {
                         int joint = v.id[m]; float weight = v.w[m] / 255.f;
@@ -554,7 +900,7 @@ struct World {
                             if (k == 4 && a.sculpt_upright[j]) continue;
                             auto& u = s[j]; V lever = pt - u.x;
                             V grad = lever.cross(hit.n);
-                            float amount = weight * min(4.5f, hit.pen);
+                            float amount = weight * min(4.5f, hit.pen) * (pass >= passes ? 1.45f : 1.f);
                             u.torque = u.torque + grad * (amount / (14.f + grad.sq()));
                             u.push = u.push + hit.n * amount; u.mass += weight;
                         }
@@ -570,6 +916,12 @@ struct World {
                     u.local = (Q{dv * rot_w, 1.f} * u.local).unit();
                     if (a.b[b.p].k == k && k != 3 && k != 4)
                         u.d = (u.d + p.g.inv().rot(u.push * (gain * .20f))).cap(k == 2 ? 1.999f : 2.199f);
+                    if (a.panel[j] || a.under_brim[j] || a.seam[j]) {
+                        u.d = u.d.cap(.35f);
+                        Q delta = u.local * b.q.inv();
+                        V v = delta.v.cap(sqrtf(.5f * (1.f - garment_limit(j))));
+                        u.local = Q{v, sqrtf(1.f - v.sq())} * b.q;
+                    }
                     fk(j);
                 }
             }
@@ -580,11 +932,11 @@ struct World {
     void solve(int k, int step, const World* partner) {
         auto& ids = a.group[k]; if (ids.empty()) return;
         constexpr float dt = 1.f / 240.f;
-        // True Earth gravity per layer (Skirt/Outer/Sleeves 100% frozen; Hair = lively silky Earth gravity!)
+        // True Earth gravity per layer (Original layer gravity; Hair = lively silky Earth gravity!)
         const float gravity[] = {0, .90f, 1.05f, .96f, 1.02f, 1.25f, 1.25f};
         // Lively lightly-underdamped silk damping at 240Hz on Hair (crisp beat-synced flow, zero syrup lag! Cloth frozen!)
         const float damp_k[]  = {0, .962f, .976f, .974f, .980f, .974f, .974f};
-        // Light aerodynamic drag on Hair so whip tips stay crisp and responsive (Cloth frozen!)
+        // Light aerodynamic drag on Hair so whip tips stay crisp and responsive
         const float drag_k[]  = {0, .24f, .22f, .24f, .065f, .26f, .26f};
 
         for (int j : ids) {
@@ -631,8 +983,10 @@ struct World {
             // When upright (upright -> 1), sculpted anime hair ALREADY encodes Earth gravity in its sleek silhouette!
             // When tilting/bowing/lying down (upright -> 0), full Earth gravity + w_up cascades hair smoothly to the floor!
             u.guide = attached ? p.skin : p.guide;
+            if (a.hasTailPose && j >= 350 && j < 357)
+                u.guide = (u.guide * tailBend[j - 350]).unit();
             u.upright = attached ? clamp(p.skin.rot({0, 0, 1}).z, 0.f, 1.f) : p.upright;
-            if (attached) {
+            if (attached && !a.seam[j]) {
                 V up = {0, 0, 1}; V z = u.guide.rot(up);
                 if (k == 2 || k == 3) {
                     u.guide = swing(z, z * .20f + up * .80f, -.85f) * u.guide;
@@ -645,14 +999,17 @@ struct World {
             }
             V axis = u.guide.rot(b.tip);
             V bend = (p.g * b.q * b.g.inv()).rot(b.tip);
+            if (a.hasTailPose && j >= 350 && j < 357)
+                bend = (p.skin * tailBend[j - 350]).rot(b.tip);
             // Low bend_w (0.28) on long hair lets each segment flex independently into a true silk S-wave instead of a rigid plank!
             float bend_w = (k == 4) ? (uprightSculpt ? .90f : (.56f - .28f * freeHair))
                          : (k == 5 || k == 6) ? (attached ? .28f : .16f)
                          : (k == 3) ? (attached ? .30f : .26f)
                          : (attached ? .24f : .22f);
+            if ((a.panel[j] || a.seam[j]) && !attached) bend_w = .74f;
             V ref = axis * (1.f - bend_w) + bend * bend_w;
             // Only long hanging sleeves pull reference downward (Cloth 100% frozen!)
-            if ((k == 5 || k == 6) && !attached) {
+            if ((k == 5 || k == 6) && !attached && !a.panel[j] && !a.seam[j]) {
                 const float L_tip = b.tip.len();
                 V down_v = V{ref.x * .35f, ref.y * .35f, -L_tip}.unit() * L_tip;
                 const float gw = .55f * b.depth;
@@ -668,8 +1025,45 @@ struct World {
                              : (k == 5 || k == 6) ? (drag_k[k] + .12f * shortSleeve)
                              : drag_k[k];
             const V v_rel_prev = u.vel - u.anchorVel;
+            // Air velocity at the moving pivot includes orbital motion in turns.
+            // A short low-pass per link transmits the change of direction down the chain.
+            const float lengthWeight = clamp((a.span[j] - 12.f) / 26.f, 0.f, 1.f);
+            const float exposure = (a.tail[j] || a.under_brim[j] || uprightSculpt) ? 0.f :
+                lengthWeight * (a.exposure[j] / 255.f);
+            const V pivot = travel.cap(1.6f);
+            const V targetFlow = attached ? pivot : pivot * .68f + p.airVelocity * .32f;
+            u.airVelocity = u.airVelocity + (targetFlow - u.airVelocity) * (.32f - .17f * b.depth);
+            const float speed = u.airVelocity.len() * 240.f;
+            const float active = clamp((speed - 12.f) / 95.f, 0.f, 1.f);
+            u.motion += (active - u.motion) * (active > u.motion ? .11f : .022f);
             const float air = 1.f / (1.f + drag * v_rel_prev.len());
-            const V v_advance = carry_spike + u.anchorVel + v_rel_prev * (damp * air);
+            // Relax damping in motion and settle gradually after the driving motion stops.
+            const float response = exposure * (.45f + .55f * b.depth);
+            const float delta = response * (.028f * u.motion - .021f);
+            // Long articulated props amplify a one-step anchor lag at every link.
+            // Transport the tip by the current anchor displacement, with light drag.
+            // A child's anchor includes the parent's constraint corrections. Feeding
+            // that acceleration back at full strength excites the next short link.
+            V advance = carry_spike + u.anchorVel;
+            if (k == 4) {
+                const float longLock = clamp((a.span[j] - 38.f) / 32.f, 0.f, 1.f);
+                const float inertia = attached ? (.30f + .70f * freeHair)
+                                               : (.04f + .16f * freeHair + .54f * longLock);
+                advance = travel + (advance - travel) * inertia;
+            }
+            V v_advance = advance + v_rel_prev * ((damp + delta) * air);
+            if (a.tail[j]) {
+                // The locomotion guide already contains the steady trailing angle.
+                const float carry = a.hasTailPose ? .997f : .96f;
+                v_advance = travel * carry + v_rel_prev * (.85f * air);
+            }
+            if (a.panel[j] && !attached) v_advance = travel * .90f + v_rel_prev * ((.93f + delta) * air);
+            // Carry the moving attachment once. Feeding the full anchor
+            // acceleration into every fork makes the sleeve whip on turns.
+            if (a.seam[j]) {
+                const float inertia = k == 3 ? .06f : .10f + .13f * b.depth;
+                v_advance = travel + (advance - travel) * inertia + v_rel_prev * (.91f * air);
+            }
             V rest_world = base + ref;
 
             // Quadratic world-space aerodynamic slipstream on Hair ONLY:
@@ -694,6 +1088,52 @@ struct World {
                 }
             }
 
+            // The existing hair slipstream is already quadratic. For garments
+            // only add transverse pivot drag, since local velocity is damped above.
+            if (k != 4 && response > 0.f && speed > 14.f) {
+                const V tangent = (u.old - u.prev).unit();
+                const V wind = u.airVelocity - tangent * u.airVelocity.dot(tangent);
+                const float across = wind.len() * 240.f;
+                const float coeff = k == 2 ? .000012f : k == 3 ? .000017f :
+                                    k == 1 ? .000045f : .000026f;
+                const float pressure = max(0.f, across - 14.f);
+                const float accel = min(.90f, coeff * pressure * pressure);
+                f_aero = wind.unit() * (-980.f * dt * dt * response * accel);
+            }
+            // Sample a shared breeze in stage coordinates. Absolute substeps keep
+            // the phase continuous across overlapping bake chunks and duet sides.
+            if (response > 0.f && (k == 4 || flowing_cloth(a, j))) {
+                const float time = step * dt;
+                const float phase = time - .0025f * u.x.x + .0009f * u.x.y;
+                const float gust = .50f + .30f * sinf(2.05f * phase) +
+                                   .15f * sinf(4.31f * phase + .012f * u.x.z) +
+                                   .05f * sinf(7.61f * phase - .018f * u.x.y);
+                V breeze{1.f, -.30f + .36f * sinf(1.37f * phase), .09f * sinf(3.1f * phase)};
+                if (k == 4 && a.back_chest[j] >= 0) {
+                    const V fwd = s[a.back_chest[j]].skin.rot({0, 1, 0});
+                    breeze = breeze - fwd * max(0.f, breeze.dot(fwd));
+                }
+                const V linkAxis = (u.old - u.prev).unit();
+                breeze = breeze - linkAxis * breeze.dot(linkAxis);
+                const float catchWind = k == 4 ? .46f * freeHair : k == 1 ? .55f :
+                                        k == 2 ? .26f : k == 3 ? .36f : .43f;
+                const float gain = clamp(time * 1.5f, 0.f, 1.f) * (1.f - u.motion);
+                f_aero = f_aero + breeze * (980.f * dt * dt * response * catchWind * gust * gain);
+            }
+            // Recover a fraction of the outward acceleration lost to the
+            // angular speed cap. Only driven turns, never a spinning cloth link.
+            if ((k == 2 || k == 3) && response > 0.f) {
+                int driver = b.p;
+                while (driver >= 0 && a.b[driver].k != 0) driver = a.b[driver].p;
+                if (driver >= 0) {
+                    const auto& bodyJoint = s[driver];
+                    const float turn = max(0.f, fabsf(bodyJoint.yawRate) - 1.25f);
+                    V radial = u.old - bodyJoint.x;
+                    radial.z = 0;
+                    const V lift = (radial * (turn * turn * .72f)).cap(820.f);
+                    f_aero = f_aero + lift * (response * dt * dt);
+                }
+            }
             // Gravity per layer:
             // - Cloth (k=1,2,3,5,6): 100% bit-exact frozen!
             // - Hair (k=4): crisp Earth gravity (0.80G upright -> snappy natural swing & fall, zero slow-mo float;
@@ -710,16 +1150,32 @@ struct World {
             } else if (k == 5 || k == 6) {
                 grav_mult = 1.f + .65f * clamp((reach - 15.f) / 35.f, 0.f, 1.f);
             }
+            if (a.seam[j]) {
+                grav_mult = k == 3 ? .10f : .22f + .30f * b.depth;
+                stiffness = k == 3 ? 650.f : 195.f + 215.f * root;
+            }
+            if (a.panel[j] && !attached) {
+                grav_mult = .38f;
+                stiffness = 235.f;
+            }
+            if (a.tail[j]) {
+                // Stand already includes sag, so keep just a residual weight.
+                grav_mult = a.hasTailPose ? .065f : .32f;
+                stiffness = 180.f + 180.f * root;
+            }
             u.tip = u.tip + v_advance + f_aero
                     + (rest_world - u.tip) * (stiffness * dt * dt)
                     + V{0, 0, -980.f * gravity[k] * grav_mult * dt * dt};
             pose(j, false);
+            if (k <= 4) u.predicted = u.tip - u.x;
         }
 
         // XPBD lateral cloth edges with pleat-expansion deadband ([0.95, 1.14] on skirt, [0.94, 1.18] on outer)
         for (int pass = 0; pass < 3; ++pass) {
             for (size_t h = 0; h < a.edges.size(); ++h) {
                 auto& e = a.edges[h]; if (a.b[e.a].k != k) continue;
+                // Coincident skin pivots on a tail are not adjacent cloth panels.
+                if (a.tail[e.a] || a.tail[e.b]) continue;
                 int i = a.b[e.a].p, j = a.b[e.b].p; if (i == j) continue;
                 float mi = float(a.b[i].k == k), mj = float(a.b[j].k == k);
                 if (mi + mj == 0) continue;
@@ -735,7 +1191,8 @@ struct World {
                 if (!pass) lam[h] = 0;
                 float dl = (target_len - len - alpha * lam[h]) / (mi + mj + alpha); lam[h] += dl;
                 V d = z.unit() * clamp(dl, -.16f, .16f);
-                s[i].tip = s[i].tip + d * mi; s[j].tip = s[j].tip - d * mj;
+                s[i].tip = s[i].tip + d * (mi * a.edgeScale[i]);
+                s[j].tip = s[j].tip - d * (mj * a.edgeScale[j]);
             }
             for (int j : ids) pose(j, false);
         }
@@ -774,8 +1231,9 @@ struct World {
             if (k == 4 && a.sculpt_upright[j]) { pose(j, false); continue; }
             auto& u = s[j]; auto& b = a.b[j]; Hit hit;
             capsule(u.tip, b.x + b.tip, hit, false, k == 4 ? .20f : .35f, k == 4 ? .75f : 1.f);
+            if (k == 2 && a.skirt && u.x.z < 32.f) thigh_support(u.tip, b.x + b.tip, hit);
             if (partner) partner_hit(u.tip, *partner, hit);
-            if (k == 3) surface(u.tip, 2, .35f, hit, 4.5f, .35f);
+            if (k == 3) surface(u.tip, 2, .12f, hit, 2.f, .12f);
             if (hit.pen > 0) {
                 u.tip = u.tip + hit.n * min(.055f, hit.pen * .05f);
                 u.contactN = u.contactN + hit.n * hit.pen;
@@ -810,22 +1268,24 @@ struct World {
         //   Stops hidden inner-face shoulder grazing from blowing upper back hair out into a hunchback ')' arch!
         // - Outer (k=3): denser continuous 240Hz skirt clearance via smooth sliding u.d + rotation (100% frozen!)
         auto& points = a.mesh[k].ids;
-        const int stride = (k == 3 ? 6 : (k == 2 ? 16 : 20));
+        const int stride = (k == 3 ? 6 : (k == 2 ? (a.skirt ? 10 : 16) : 20));
         for (int h = step % stride; h < int(points.size()); h += stride) {
             int idx = points[h]; auto& v = a.pts[idx]; if (v.k != k) continue;
             V x = skin(idx); Hit hit;
-            capsule(x, v.x, hit, false, k == 4 ? .20f : .36f, k == 4 ? .75f : 1.f);
+            capsule(x, v.x, hit, false, k == 4 ? .20f : (k == 2 ? .14f : .36f), k == 4 ? .75f : 1.f, k == 3 || k >= 5);
+            if (k == 2 && a.skirt) thigh_support(x, v.x, hit);
             if (k == 4) {
                 surface(x, 0, hair_gap0[idx], hit, 2.8f, -.65f);
             } else {
                 surface(x, 0, v.gap[0], hit, 2.8f);
             }
             if (partner) partner_hit(x, *partner, hit);
-            if (k == 3) surface(x, 2, v.gap[1], hit, 8.5f, .85f);
+            if (k == 3) surface(x, 2, v.gap[1], hit, 6.f, .16f);
             else if (k >= 5) {
                 surface(x, 2, v.gap[1], hit, 3.0f, .55f);
                 surface(x, 3, v.gap[2], hit, 3.0f);
             }
+            stage_contact(k, x.z, hit);
             if (hit.pen <= 0) continue;
             float denom = .05f;
             for (int m = 0; m < 8; ++m) if (v.w[m] && a.b[v.id[m]].k == k && !(k == 4 && a.sculpt_upright[v.id[m]])) {
@@ -851,9 +1311,16 @@ struct World {
         for (int j : ids) {
             auto& u = s[j]; auto& b = a.b[j];
             pose(j, true);
+            if (k == 2 || k == 3) track_drape(j);
             const float L = max(1.5f, b.tip.len());
             const V anchor_v = (u.x - u.prev).cap(1.6f);
             V rel_v = (u.tip - u.x) - (u.old - u.prev);
+            // Split positional depenetration from physical velocity. Reusing
+            // the entire correction as momentum repeatedly launches resting hair.
+            if (k == 4) {
+                const float longLock = clamp((a.span[j] - 38.f) / 32.f, 0.f, 1.f);
+                rel_v = rel_v - ((u.tip - u.x) - u.predicted) * (.94f - .40f * longLock);
+            }
             V radial_dir = (u.tip - u.x).unit();
             rel_v = rel_v - radial_dir * rel_v.dot(radial_dir);
             const float freeHair = (k == 4) ? clamp((a.span[j] - 7.f) / 30.f, 0.f, 1.f) : 0.f;
@@ -877,6 +1344,12 @@ struct World {
                     }
                 }
             }
+            if ((k == 2 || k == 3) && u.tip.z < 3.f) {
+                // Bleed off impact, then retain tangential sliding along the floor.
+                const float contact = clamp((3.f - u.tip.z) / 2.5f, 0.f, 1.f);
+                rel_v = rel_v * (1.f - .12f * contact);
+                if (rel_v.z < 0.f) rel_v.z *= 1.f - .55f * contact;
+            }
             u.anchorVel = anchor_v;
             if (u.contact) {
                 if (k == 4 && u.contactN.sq() > 1e-8f) {
@@ -887,6 +1360,14 @@ struct World {
                     // NEVER suck hair back when it launches outward into the air (vn > 0)!
                     if (vn < 0.f) vn *= .15f;
                     u.vel = anchor_v + vt * .965f + cn * vn;
+                } else if ((k == 2 || k == 3 || (k == 1 && flowing_cloth(a, j))) && u.contactN.sq() > 1e-8f) {
+                    // Let fabric slide along skin and other layers without
+                    // converting the collision correction into a launch.
+                    const V normal = u.contactN.unit();
+                    const float vn = rel_v.dot(normal);
+                    const float correction = ((u.tip - u.x) - u.predicted).dot(normal);
+                    const float outgoing = max(0.f, vn - .8f * max(0.f, correction));
+                    u.vel = anchor_v + (rel_v - normal * vn) * .972f + normal * outgoing;
                 } else {
                     const float contact_damp = (k == 3 ? .88f : .82f);
                     u.vel = anchor_v + rel_v * contact_damp;
@@ -918,15 +1399,18 @@ void simulate(const vector<Asset>& data, int start, int end, Output* out) {
         w[0].bind_partner(w[1]);
         w[1].bind_partner(w[0]);
     }
-    for (int f = max(0, start - 72); f < end; ++f) {
+    // Settle the initial pose before emitting frame zero, including prone starts.
+    const int settle = any_of(data.begin(), data.end(), [](const Asset& a) { return a.skirt; }) ? 36 : 0;
+    for (int tick = max(-settle, start - 72); tick < end; ++tick) {
+        int f = max(0, tick);
         for (int h = 0; h < 4; ++h) {
             for (auto& side : w) side.body(f, (h + 1) * .25f, side.first || (h & 1) != 0);
             for (int k : {1, 2, 3, 5, 6, 4})
                 for (size_t i = 0; i < w.size(); ++i)
-                    w[i].solve(k, 4 * f + h, w.size() == 2 ? &w[1 - i] : nullptr);
+                    w[i].solve(k, 4 * (tick < 0 ? tick + settle : f) + h, w.size() == 2 ? &w[1 - i] : nullptr);
             for (auto& side : w) side.first = false;
         }
-        if (f >= start) for (size_t i = 0; i < w.size(); ++i) {
+        if (tick >= start) for (size_t i = 0; i < w.size(); ++i) {
             auto saved = w[i].s;
             w[i].polish(w.size() == 2 ? &w[1 - i] : nullptr);
             for (int j : data[i].ids) {
@@ -940,6 +1424,30 @@ void simulate(const vector<Asset>& data, int start, int end, Output* out) {
 
 Key mix(Key a, Key b, float t) { return {a.q.mix(b.q, t), a.d * (1.f - t) + b.d * t}; }
 
+__declspec(noinline) void soften_cloth(const Asset& asset, int n, vector<Key>& keys, vector<Key>& tmp) {
+            const auto& ids = asset.ids;
+            const int m = int(ids.size());
+            // A symmetric fourth-difference pass keeps slow swings and constant acceleration.
+            // Sample two frames apart to catch chatter left after the one-frame polish.
+            tmp = keys;
+            for (int j = 0; j < m; ++j) {
+                const int id = ids[j];
+                if (!flowing_cloth(asset, id)) continue;
+                const float depth = asset.b[id].depth;
+                const float reach = clamp((asset.span[id] - 12.f) / 32.f, 0.f, 1.f);
+                const float lag = .48f * depth * reach;
+                for (int f = 4; f + 4 < n; ++f) {
+                    const size_t t = size_t(f) * m + j;
+                    const Key nearPair = mix(keys[t - 2*m], keys[t + 2*m], .5f);
+                    const Key farPair = mix(keys[t - 4*m], keys[t + 4*m], .5f);
+                    const Key smooth = mix(mix(keys[t], nearPair, .32f / 1.08f), farPair, -.08f);
+                    const float fade = min(1.f, .25f * min(f - 3, n - 4 - f));
+                    tmp[t] = mix(keys[t], mix(smooth, keys[t - m], lag), fade);
+                    tmp[t].d = tmp[t].d.cap(max(keys[t].d.len(), keys[t - m].d.len()));
+                }
+            }
+            keys.swap(tmp);
+}
 struct Writer {
     ofstream f; uint64_t hash = 14695981039346656037ull;
     void put(const void* ptr, size_t n) {
@@ -1126,6 +1634,7 @@ int wmain(int argc, wchar_t** argv) try {
                 keys.swap(tmp);
                 if (!any) break;
             }
+            soften_cloth(a[i], n, keys, tmp);
             for (auto& v : keys)
                 if (!(fabsf(v.q.w * v.q.w + v.q.v.sq() - 1.f) < .0002f && v.d.sq() <= 4.85f))
                     throw runtime_error("key validation failed");

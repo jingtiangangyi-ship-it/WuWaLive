@@ -686,7 +686,16 @@ private:
     static int __cdecl hand_frame(const wuwa_live_native_bones::handhold::World* a,
         const wuwa_live_native_bones::handhold::World* b,float time,float release,int session,int kind,
         const wuwa_live_pose::Transform* donor) noexcept {
-        const int result=wuwa_live_native_bones::duo_pose.contact(*a,*b,time,release,kind,donor);
+        auto& livePose=wuwa_live_native_bones::duo_pose;
+        const bool danceFrame=kind==wuwa_live_duo::Duet;
+        const int before=danceFrame?livePose.recovering:0;
+        const int result=livePose.contact(*a,*b,time,release,kind,donor);
+        if(danceFrame&&time>=0&&(before!=livePose.recovering||result<=-4)){
+            char msg[144]{};
+            std::snprintf(msg,sizeof msg,"MMD_POSE_%s session=%d previousMask=%d pendingMask=%d result=%d",
+                result<=-4?"TIMEOUT":livePose.recovering?"STALL_WAIT":"RESUMED",session,before,livePose.recovering,result);
+            log_event_cb(msg);
+        }
         if(time<0&&result>0){
             auto& d=wuwa_live_duo::desk;
             std::scoped_lock lock(d.mutex);
@@ -733,29 +742,67 @@ private:
             auto clip=dance.active.load();
             return clip?clip->face_word(dance.time.load(),g):0;
         }
-        case 46: {
-            auto& dance=wuwa_live_dance::player;
-            const int g=static_cast<int>(generation);
-            auto ens=dance.ensemble.load();
-            if(ens&&g>=0){
-                const int p=g/45, w=g%45;
-                if(p<ens->count&&ens->members[p].clip){
-                    const auto& m=ens->members[p];
-                    return m.clip->face_word_v2((std::min)(dance.time.load(),m.clip->duration()),m.clipSide*45+w,dance.assistGaze.load());
-                }
-                return 0;
-            }
-            auto clip=dance.active.load();
-            return clip?clip->face_word_v2(dance.time.load(),g,dance.assistGaze.load()):0;
-        }
+        case 46:
         case 47: {
-            auto& dance=wuwa_live_dance::player;
-            const int p=static_cast<int>(generation);
-            auto ens=dance.ensemble.load();
-            if(ens&&p>=0&&p<ens->count&&ens->members[p].clip)
-                return ens->members[p].clip->has_faces_v2()?1:0;
-            auto clip=dance.active.load();
-            return (clip&&clip->has_faces_v2())?1:0;
+            // Stage 2A: case 47 and case 46 share the EXACT same slot, clip, time, and TimelineEdit snapshot
+            // via a per-actor thread_local 45-word batch cache (single timelineEdit load per actor per frame!).
+            namespace tl = wuwa_live_timeline;
+            auto& dance = wuwa_live_dance::player;
+            struct FaceBatchCache {
+                const void* clipPtr{};
+                int clipSide{-1};
+                uint64_t editVer{};
+                float time{-1.f};
+                bool assist{true};
+                bool useV2{false};
+                std::array<int, 45> words{};
+            };
+            static thread_local std::array<FaceBatchCache, tl::kMaxActors> faceCache{};
+
+            const int g = static_cast<int>(generation);
+            const int p = (operation == 47) ? g : (g >= 0 ? g / 45 : -1);
+            const int w = (operation == 47) ? 0 : (g >= 0 ? g % 45 : -1);
+            if (p < 0 || p >= tl::kMaxActors || w < 0 || w >= 45) return 0;
+
+            auto ens = dance.ensemble.load();
+            std::shared_ptr<const wuwa_live_dance::Clip> clip;
+            int clipSide = 0;
+            if (ens) {
+                if (p >= ens->count || !ens->members[p].clip) return 0;
+                clip = ens->members[p].clip;
+                clipSide = ens->members[p].clipSide;
+            } else {
+                clip = dance.active.load();
+                if (!clip || p >= clip->sides()) return 0;
+                clipSide = p;
+            }
+
+            const float rawTime = dance.time.load();
+            const float evalTime = (std::min)(rawTime, clip->duration());
+            const bool assist = dance.assistGaze.load();
+            const uint64_t ver = dance.timelineEditVer.load(std::memory_order_acquire);
+            auto& c = faceCache[size_t(p)];
+
+            const bool cacheHit = (operation == 46) && (w != 0) &&
+                c.clipPtr == clip.get() && c.clipSide == clipSide &&
+                c.editVer == ver && c.time == evalTime && c.assist == assist;
+            if (!cacheHit) {
+                const auto editSnap = dance.timelineEdit.load(std::memory_order_acquire);
+                c.clipPtr = clip.get();
+                c.clipSide = clipSide;
+                c.editVer = ver;
+                c.time = evalTime;
+                c.assist = assist;
+                c.useV2 = tl::actor_uses_face_v2(clip.get(), editSnap.get(), p);
+                if (c.useV2) {
+                    std::array<float, tl::kFaceChannels> weights{};
+                    tl::eval_actor_face_180(clip.get(), clipSide, p, evalTime, editSnap.get(), assist, weights);
+                    tl::pack_face_words_v2(weights, c.words);
+                } else {
+                    c.words.fill(0);
+                }
+            }
+            return (operation == 47) ? (c.useV2 ? 1 : 0) : (c.useV2 ? c.words[size_t(w)] : 0);
         }
         case 44: return static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count() & 0x7fffffff);
@@ -821,6 +868,9 @@ private:
     }
 
 public:
+    static int control_guest(int operation, int64_t generation) noexcept {
+        return guest_control(operation, generation);
+    }
     template <class RequestFill>
     static int control_cross_operation(int operation, int64_t generation, RequestFill&& request_fill) noexcept {
         namespace bones = wuwa_live_native_bones;
@@ -1004,6 +1054,16 @@ public:
         host_dll_path_ = game_dir / L"WuWaLive" / L"Cache" / L"host-v0.8.4-hardened" / L"WuWaLive.Host.dll";
         log_path_ = game_dir / L"WuWaLive.log";
         camera_path_ = game_dir / L"WuWaCamera.addon64";
+        const auto preserve_log=[](const std::filesystem::path& current){
+            std::error_code ec;
+            const auto size=std::filesystem::file_size(current,ec);
+            if(!ec&&size>0){
+                std::filesystem::copy_file(current,current.parent_path()/L"WuWaLive.previous.log",
+                    std::filesystem::copy_options::overwrite_existing,ec);
+                if(ec)OutputDebugStringA("WuWaLive: previous session log copy failed\n");
+            }
+        };
+        preserve_log(log_path_);
         bool log_writable = false;
         try {
             std::ofstream trunc(log_path_, std::ios::trunc | std::ios::binary);
@@ -1016,6 +1076,7 @@ public:
                     const auto fallback_dir = local_app / L"WuWaLive";
                     std::filesystem::create_directories(fallback_dir);
                     const auto fallback_log = fallback_dir / L"WuWaLive.log";
+                    preserve_log(fallback_log);
                     std::ofstream trunc(fallback_log, std::ios::trunc | std::ios::binary);
                     if (trunc.good()) log_path_ = fallback_log;
                 } catch (...) {}
@@ -1030,6 +1091,7 @@ public:
         prepare_failures_ = 0;
         faulted_.store(false, std::memory_order_release);
         write_log("CONFIGURED host_sha256=" + host_sha256_);
+        if(!log_writable)write_log("LOG_LOCATION=LOCALAPPDATA reason=GAME_LOG_UNWRITABLE");
     }
 
     void log_lifecycle(const char* message) const noexcept { write_log(message); }
@@ -1110,14 +1172,21 @@ public:
             const auto candidates = host_dll_candidates(game_dir_);
             std::string last_extract_err;
             bool verified=false;
+            unsigned attempt=0;
             for (const auto& candidate : candidates) {
+                ++attempt;
                 try {
-                    write_verified_file(candidate, embedded_host_data_, embedded_host_size_, host_sha256_);
+                    const auto previous=sha256_file(candidate);
+                    if(previous!=host_sha256_)
+                        write_verified_file(candidate, embedded_host_data_, embedded_host_size_, host_sha256_);
+                    write_log("HOST_CACHE candidate="+std::to_string(attempt)+" result="+
+                        (previous==host_sha256_?"REUSED":previous.empty()?"CREATED":"REPLACED_HASH_MISMATCH"));
                     host_dll_path_=candidate;
                     verified=true;
                     break;
                 } catch (const std::exception& err) {
                     last_extract_err = err.what();
+                    write_log("HOST_CACHE candidate="+std::to_string(attempt)+" failed="+last_extract_err);
                 }
             }
             if (!verified) throw std::runtime_error(last_extract_err);

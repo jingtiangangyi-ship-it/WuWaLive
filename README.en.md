@@ -12,7 +12,7 @@
 
 ---
 
-WuWaLive is a ReShade add-on for Wuthering Waves 4.0. Compared to the previous solo-only release, **WuWaLive 1.0 introduces full multi-character staging**: bring **1 to 6 owned characters** onto the same stage, arrange formations and facing, trigger paired interactions or synchronized group performances, and shoot with a dedicated gimbal-smooth camera pane and native UE4 optics.
+WuWaLive is a ReShade add-on for Wuthering Waves 4.0. Building on 1.0's 1–6 multi-character staging and native UE4 optics, **WuWaLive 1.1 upgrades the full timeline into a unified studio**: all 7 track types (Body / Left Hand / Right Hand / Stage Root / Contact Lock / Face & Gaze / Tongue / Camera) now share independent In/Out single-end fades with draggable gold slope handles, shot/A-B scoped continuous keyframes with Bezier easing, ContactKey animation, MMD Flow music-aware camera direction, camera-swap cache reuse, and improved XPBD cloth physics.
 
 > **Third-party mods may put your account at risk, including a possible ban. WuWaLive is completely free and strictly limited to characters and outfits already owned by your account.**
 
@@ -22,14 +22,14 @@ WuWaLive is a ReShade add-on for Wuthering Waves 4.0. Compared to the previous s
 | --- | --- |
 | **Multi-character staging (1–6)** | Cast 1 to 6 owned characters in one project, arrange custom stage positions, facing and mirroring, with native + layered offline XPBD cloth/hair physics (also supports custom motion and audio tracks). |
 | **Paired interactions** | Frame two characters holding hands, hugging or performing paired takes, with optional first-person POV per actor. |
-| **Dedicated Camera & UE4 Optics** | Open the clean Camera side pane for a 19-move gimbal-stabilized stage director (music-aware pacing, 2–3 actor sub-group framing, front-row occlusion avoidance, optional main center focus & single-actor fancam), expanded framing controls, plus native UE4 Depth of Field, Bloom, Vignette and letterbox bars across all camera modes. |
-| **Actions & Pose Studio** | Browse idle animations and photo poses, fine-tune limbs and joints, and save reusable presets. |
-| **Expression Editor** | Pick a preset and fine-tune eyes, mouth and gaze to match the scene. |
+| **Dedicated Camera & MMD Flow** | Switch between MMD Flow and Movie Director modes in the Camera side pane, with music-aware continuous tracking & cuts (19 gimbal-stabilized moves, sub-group framing, occlusion avoidance, main center bias & single-actor fancam) plus native UE4 Depth of Field, Bloom, Vignette and letterbox bars. |
+| **All-Track Timeline & Single-End Fades (New in v1.1)** | Independent In/Out fade buttons, Hard Cut toggle and draggable top gold slope handles on every track's clips (Body, Hands, Root, Contact, Face, Tongue, Camera), plus shot/A-B scoped continuous keyframes, Bezier curve editing and ContactKey animation. |
+| **Actions, Pose & 180-Channel Face Studio** | Browse idle animations and photo poses, fine-tune joints, 180-channel expressions, gaze and tongue, and save reusable project files. |
 | **Built-in Cache Manager** | One-click cleanup for temporary/legacy files and safe recomputable cache clearing while preserving your projects and original library. |
 
 ## Download & installation
 
-1. Download **`WuWaLive-1.0-Universal.zip`** from [Releases](https://github.com/jingtiangangyi-ship-it/WuWaLive/releases/latest) (GitHub's auto-generated Source code archive is source only and cannot be installed directly).
+1. Download **`WuWaLive-1.1-Universal.zip`** from [Releases](https://github.com/jingtiangangyi-ship-it/WuWaLive/releases/latest) (GitHub's auto-generated Source code archive is source only and cannot be installed directly).
 2. Requires **Windows x64, DirectX 12, and ReShade with Full Add-on Support**.
 3. Exit the game and open `Wuthering Waves Game\Client\Binaries\Win64` (next to `Client-Win64-Shipping.exe`).
 4. Extract both **`WuWaLive.addon64`** and the entire **`WuWaLiveMMD`** folder directly into `Win64`. When upgrading, back up previous files first; overwriting these two items preserves your personal settings, projects and library.
@@ -43,9 +43,10 @@ WuWaLive is a ReShade add-on for Wuthering Waves 4.0. Compared to the previous s
 ## Compatibility & verification
 
 * **CN 4.0 / Bilibili 4.0 / Global 4.0**: Single universal package with automatic region detection. Native cloth physics and offline layered XPBD run side by side; if a game executable update or Steam binary offset invalidates native physics addresses, WuWaLive safely falls back to layered XPBD without crashing.
-* **Official SHA-256 (v1.0)**:
-  * `WuWaLive-1.0-Universal.zip`: `232c5c5e6343614a6c8a41d0d10f7a820280b5f8304086271c97cf5d06f5fb8b`
-  * `WuWaLive.addon64`: `ba0081d523145aa3526b12e490da38193dc350d18fd013000fc4ca7e8bee4892`
+* **Official SHA-256 (v1.1)**:
+  * `WuWaLive-1.1-Universal.zip`: `09595811a40b6f3c23e0604075e97f19c2ff0a7611130c0852cb14caa18eca38`
+  * `WuWaLive.addon64`: `53a92d2087edae481bf0e913b81e68770e395ecc3b7c799e7a06faa1f1a7059e`
+  * `WuWaLiveMMD/xpbd/xpbd_solver.exe`: `9359a0f16e966c6ce39319d43b5b78cfdd306222ea8b354dc557d8cd22e4b776`
 * Package excludes game assets, ReShade, WuWaCamera and third-party motion/audio files. See [BUILD.md](BUILD.md) for source build instructions.
 
 ## Feedback

@@ -23,15 +23,15 @@ struct PreviewGpu {
     int width{},height{},hand=-1;
     struct Params {float w,h;UINT start;float scale;};
     static void require(HRESULT hr){if(FAILED(hr))throw hr;}
-    void create(const Viewport& v){
+    void pipeline(const BYTE* vs,size_t vsSize,const BYTE* ps,size_t psSize,UINT bytes){
         const D3D_FEATURE_LEVEL feature=D3D_FEATURE_LEVEL_11_0;
         require(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,&feature,1,D3D11_SDK_VERSION,&device,nullptr,&context));
-        require(device->CreateVertexShader(preview_vs,sizeof preview_vs,nullptr,&vertex));
-        require(device->CreatePixelShader(preview_ps,sizeof preview_ps,nullptr,&pixel));
+        require(device->CreateVertexShader(vs,vsSize,nullptr,&vertex));
+        require(device->CreatePixelShader(ps,psSize,nullptr,&pixel));
         D3D11_INPUT_ELEMENT_DESC attrs[]{
             {"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,12,D3D11_INPUT_PER_VERTEX_DATA,0}};
-        require(device->CreateInputLayout(attrs,2,preview_vs,sizeof preview_vs,&layout));
+        require(device->CreateInputLayout(attrs,2,vs,vsSize,&layout));
         D3D11_RASTERIZER_DESC rs{};
         rs.CullMode=D3D11_CULL_NONE;rs.FillMode=D3D11_FILL_SOLID;rs.DepthClipEnable=TRUE;
         require(device->CreateRasterizerState(&rs,&raster));
@@ -41,22 +41,29 @@ struct PreviewGpu {
         context->VSSetShader(vertex.Get(),nullptr,0);
         context->PSSetShader(pixel.Get(),nullptr,0);
         D3D11_BUFFER_DESC b{};
-        b.Usage=D3D11_USAGE_DEFAULT;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.ByteWidth=sizeof(Params);
+        b.Usage=D3D11_USAGE_DEFAULT;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.ByteWidth=bytes;
         require(device->CreateBuffer(&b,nullptr,&params));
         context->VSSetConstantBuffers(0,1,params.GetAddressOf());context->PSSetConstantBuffers(0,1,params.GetAddressOf());
+    }
+    void create(const Viewport& v){
+        pipeline(preview_vs,sizeof preview_vs,preview_ps,sizeof preview_ps,sizeof(Params));
+        D3D11_BUFFER_DESC b{};
         b.BindFlags=D3D11_BIND_VERTEX_BUFFER;b.ByteWidth=UINT(v.size*sizeof(Viewport::Point));
         b.Usage=D3D11_USAGE_DYNAMIC;b.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
         require(device->CreateBuffer(&b,nullptr,&points));
         UINT stride=sizeof(Viewport::Point),offset=0;
         context->IASetVertexBuffers(0,1,points.GetAddressOf(),&stride,&offset);
-        maps.resize(v.section_count);
+        textures(v,maps);
+    }
+    void textures(const Viewport& v,std::vector<Ptr<ID3D11ShaderResourceView>>& output){
+        output.resize(v.section_count);
         for(int s=0;s<v.section_count;++s){
             if(!v.sections[s].count)continue;
             D3D11_TEXTURE2D_DESC d{512,512,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_IMMUTABLE,D3D11_BIND_SHADER_RESOURCE,0,0};
             D3D11_SUBRESOURCE_DATA init{v.sections[s].texels,2048,0};
             Ptr<ID3D11Texture2D> texture;
             require(device->CreateTexture2D(&d,&init,&texture));
-            require(device->CreateShaderResourceView(texture.Get(),nullptr,&maps[s]));
+            require(device->CreateShaderResourceView(texture.Get(),nullptr,&output[s]));
         }
     }
     void resize(UINT w,UINT h){
@@ -105,6 +112,10 @@ struct PreviewGpu {
             context->PSSetShaderResources(0,1,maps[s].GetAddressOf());
             context->DrawIndexed(part.count,part.start,0);
         }
+        download(v);
+    }
+    void download(Viewport& v){
+        D3D11_MAPPED_SUBRESOURCE mapped{};
         Ptr<ID3D11Resource> target;
         color->GetResource(&target);
         context->CopyResource(readback.Get(),target.Get());

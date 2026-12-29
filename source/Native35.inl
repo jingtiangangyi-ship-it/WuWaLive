@@ -26,21 +26,47 @@ public:
         return accepted.mesh==rig.mesh&&accepted.asset==rig.asset&&accepted.side==side&&
                tick==frame.tick?Mode::Native:Mode::Missing;
     }
+    bool is_native(uint64_t generation,uint64_t frameTick){
+        std::scoped_lock lock(guard);
+        return accepted.generation&&accepted.generation==generation&&tick==frameTick;
+    }
 };
-template<class MirrorFn>
+struct NoPostMagnet { void operator()(pose::Transform*) const noexcept {} };
+template<class MirrorFn,class PostMagnetFn=NoPostMagnet>
 inline bool finish(Route::Mode mode,const wuwa_live_dance::Clip& clip,const choreography::Frame& frame,
                    int side,const pose::Transform* evaluated,pose::Transform* output,int count,
                    bool pov,wuwa_live_dance::LiveFabric& fabric,bool cloth,const char*& applied,
-                   bool ownStage,bool mirrored,MirrorFn&& mirrorPose,int castIndex=-1){
+                   bool ownStage,bool mirrored,MirrorFn&& mirrorPose,int castIndex=-1,
+                   const wuwa_live_timeline::TimelineEdit* edit=nullptr,
+                   const float* myContactSuppress=nullptr,const float* peerContactSuppress=nullptr,
+                   PostMagnetFn&& postMagnet=PostMagnetFn{}){
     if(mode==Route::Mode::Missing)return false;
+    auto applyEdit=[&](pose::Transform* dst){
+        if(!edit||castIndex<0)return;
+        const int model=side?clip.reply:clip.lead;
+        if(model<0||model>=int(std::size(pose::detail_rigs)))return;
+        const auto ep=wuwa_live_timeline::eval_actor_pose(edit,castIndex,frame.time);
+        if(!ep.active)return;
+        const auto& p=clip.parts[side];
+        const auto& w=frame.world[side];
+        const auto& origin=ownStage?w:frame.world[0];
+        const pose::Q stage=origin.rotation*(ownStage?p.basis:clip.parts[0].basis);
+        const pose::Q stageToComp=pose::unit(pose::inverse(w.rotation)*stage);
+        wuwa_live_timeline::apply_pose_to_local(dst,count,pose::detail_rigs[model].mapped.data(),ep,stageToComp);
+    };
     if(mode==Route::Mode::Native){
         std::copy_n(evaluated,count,output);
+        applyEdit(output);
+        postMagnet(output);
         applied="native";
         return true;
     }
     if(!clip.apply(frame,side,output,count,pov,ownStage,castIndex))return false;
+    applyEdit(output);
     if(mirrored&&!mirrorPose(output))return false;
-    applied=fabric.apply(clip,frame,side,output,cloth,ownStage,!mirrored);
+    const int peerActorSlot=(castIndex>=0&&clip.sides()==2)?(side==0?castIndex+1:castIndex-1):-1;
+    applied=fabric.apply(clip,frame,side,output,cloth,ownStage,!mirrored,edit,castIndex,peerActorSlot,
+                         myContactSuppress,peerContactSuppress,std::forward<PostMagnetFn>(postMagnet));
     return true;
 }
 // Validate the Studio actor before letting Poser evaluate its compiled motion.

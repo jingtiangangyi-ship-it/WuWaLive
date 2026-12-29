@@ -47,6 +47,7 @@ struct Snapshot {
 };
 inline Snapshot snapshot;
 inline std::atomic<bool> first_frame{};
+inline std::atomic<uint32_t> stage_refresh_ms{};
 // The F11 thread is the only writer. A new panel session invalidates earlier edits.
 struct Edit {
     int slot,session,revision,serial;

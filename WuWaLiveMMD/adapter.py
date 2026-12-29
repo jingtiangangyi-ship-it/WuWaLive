@@ -54,7 +54,8 @@ def clamp_rot_angle(q,max_rad,margin_rad):
     v=q[...,:3]
     vn=length(v)
     ang=2*np.arctan2(vn,np.clip(q[...,3:4],0.,1.))
-    clamped=soft_clamp(ang,0.,max_rad,margin_rad)
+    # The angle is a magnitude. A soft lower bound at zero amplifies axis reversals.
+    clamped=soft_clamp(ang,-max_rad,max_rad,margin_rad)
     ratio=np.where(vn>1e-7,np.sin(clamped*0.5)/np.maximum(vn,1e-7),1.)
     return norm(np.concatenate([v*ratio,np.cos(clamped*0.5)],-1))
 def stage(v):
@@ -153,6 +154,21 @@ class Source:
         for name in names:result=mul(result,self.get(name)[:,3:])
         return result
 
+def source_arm_axis(src,side,lateral):
+    # Some exports key the forearm on every beat but leave its twist at zero.
+    # A fixed upper-arm twist axis still identifies the authored arm slope.
+    for suffix in ('手捩','腕捩'):
+        roll=src.q(side+suffix)[:,:3]
+        useful=roll[length(roll).ravel()>.02]
+        if len(useful)<8:continue
+        unit=norm(useful)
+        values,axes=np.linalg.eigh(unit.T@unit/len(unit))
+        axis=axes[:,-1]*np.sign(axes[:,-1]@lateral)
+        if values[-1]<=.98 or axis@lateral<=.5:continue
+        if suffix=='腕捩' and (abs(axis[0])>.25 or axis[2]>.1):continue
+        return axis
+    return lateral
+
 def solve(src,rig,origin,horizontal):
     ix,parent,rest,bind,basis=rig
     r=rest[ix]
@@ -205,16 +221,7 @@ def solve(src,rig,origin,horizontal):
         upper=mul(shoulder,mul(src.q(side+'腕'),ua_tw))
         lower=mul(upper,mul(src.q(side+'ひじ'),fa_tw))
         hand=mul(lower,src.q(side+'手首'))
-        # Estimate the source arm slope from a consistent forearm roll axis.
-        roll=src.q(side+'手捩')[:,:3]
-        useful=roll[length(roll).ravel()>.02]
-        arm_axis=lateral
-        if len(useful)>=8:
-            unit=norm(useful)
-            values,axes=np.linalg.eigh(unit.T@unit/len(unit))
-            axis=axes[:,-1]
-            if values[-1]>.98 and abs(axis@lateral)>.5:
-                arm_axis=axis*np.sign(axis@lateral)
+        arm_axis=source_arm_axis(src,side,lateral)
         for i,d in [(j+1,upper),(j+2,lower)]:
             put(i,mul(d,arc(r[i+1]-r[i],arm_axis)))
         palm=arc(r[30+h*15]-r[j+3],arm_axis)
